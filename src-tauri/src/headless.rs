@@ -67,13 +67,16 @@ impl LaunchSpec {
         session_id: &str,
         endpoint: LaunchEndpoint,
     ) -> Self {
+        // Trimmed because the free-model guard and the inline opencode pin
+        // trim it: the flag must carry the string that was judged.
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
         let model_args = match (model, model_flag) {
             (Some(model), Some(flag)) => vec![flag.to_string(), model.to_string()],
             _ => Vec::new(),
         };
         // opencode v2 has no top-level model flag: `opencode -m <model>` exits
-        // 1 before the TUI starts. Its pane takes the model from the
-        // per-session config instead (see `agent_mcp_wiring`), while
+        // 1 before the TUI starts. Its pane takes the model from the inline
+        // config layer instead (see `opencode_model_pin` in lib.rs), while
         // `opencode run` still takes `-m`, so `model_args` is kept for headless.
         let mut args = if normalized_program(&program) == "opencode" {
             Vec::new()
@@ -1566,12 +1569,34 @@ mod tests {
         // opencode v2 has no top-level model flag: `opencode -m <model>` exits
         // 1 before the TUI starts. `-m` exists only on `opencode run`, so the
         // pane argv must omit it while the headless argv keeps it. The pane's
-        // model travels in the per-session config instead.
+        // model travels in the inline config layer instead.
         let spec = opencode_spec(LaunchEndpoint::Dedicated {
             url: "http://127.0.0.1:43123/mcp".to_string(),
             token: "secret".to_string(),
         });
         assert_eq!(spec.args, ["--standalone"]);
+        assert_eq!(spec.model_args, ["-m", "ollama/llama3"]);
+    }
+
+    #[test]
+    fn model_flag_value_is_trimmed_like_the_guard_and_the_pin_trim_it() {
+        // The free-model guard and the inline pin both trim the id. An
+        // untrimmed `-m " x "` would hand `opencode run` a different string
+        // from the one that was judged and pinned.
+        let spec = LaunchSpec::for_session(
+            PathBuf::from("/tmp"),
+            "opencode".to_string(),
+            Vec::new(),
+            Some("  ollama/llama3\t"),
+            Some("-m"),
+            vec!["--standalone".to_string()],
+            Vec::new(),
+            "sess-trim",
+            LaunchEndpoint::Dedicated {
+                url: "http://127.0.0.1:43123/mcp".to_string(),
+                token: "secret".to_string(),
+            },
+        );
         assert_eq!(spec.model_args, ["-m", "ollama/llama3"]);
     }
 

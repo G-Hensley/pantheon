@@ -209,7 +209,10 @@ fn is_paid_openrouter_model(model: &str) -> bool {
     // Case-folded so a re-cased id ("OpenRouter/...") cannot slip past the
     // prefix check; OpenRouter resolves ids case-insensitively.
     let trimmed = model.trim().to_ascii_lowercase();
-    let trimmed = trimmed.as_str();
+    // opencode v2 reads `provider/model#variant`. What follows the `#` picks a
+    // variant and is not part of the id, so it is dropped before judging: a
+    // `:free` there says nothing about what the model costs.
+    let trimmed = trimmed.split('#').next().unwrap_or("").trim_end();
     if trimmed.is_empty() {
         return false;
     }
@@ -231,16 +234,37 @@ fn is_paid_openrouter_model(model: &str) -> bool {
     true
 }
 
+/// Whether `c` may appear in an opencode model id handed to the guard.
+///
+/// ASCII letters and digits, every punctuation mark `opencode models` printed
+/// when this was written (`-./:_~`), the `#` that separates a variant, and the
+/// `@` and `+` that version tags use. Anything else is refused rather than
+/// guessed at: braces are opencode's placeholder syntax, and whitespace or
+/// shell punctuation has no place in an id.
+fn is_model_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-./:_~#@+".contains(c)
+}
+
 /// The free-model guard for an opencode launch. Returns the refusal message
 /// when the launch must not proceed.
 ///
-/// A missing model is refused, not waved through: without `-m`, opencode falls
-/// back to its config's `model`, then to whatever model it used last, and this
-/// guard cannot see either. Requiring an explicit id is what makes the paid
-/// check cover every launch path rather than only the typed one.
+/// A missing model is refused, not waved through: with none pinned, opencode
+/// falls back to its config's `model`, then to whatever model it used last, and
+/// this guard cannot see either. Requiring an explicit id is what makes the paid
+/// check cover every launch path rather than only the typed one. The judged id
+/// is then pinned at launch: by `-m` for a headless run, and by the inline
+/// config layer for a pane (see `opencode_model_pin`).
+///
+/// The id must also be the string opencode will act on. opencode expands
+/// `{env:NAME}` and `{file:path}` inside config values, the inline pin
+/// included, so a placeholder would be judged here and its expansion launched.
+/// An id is therefore held to the characters real ids are made of (see
+/// `is_model_id_char`), and a variant with no model before it is treated as no
+/// model at all: opencode answers `#x` by choosing a model itself.
 fn opencode_model_guard(model: Option<&str>) -> Result<(), String> {
     let model = model.map(str::trim).unwrap_or("");
-    if model.is_empty() {
+    let id = model.split('#').next().unwrap_or("").trim_end();
+    if id.is_empty() {
         return Err(
             "Refused: opencode needs an explicit model. Without one it falls back to its \
              config or its last-used model, which the free-model guard cannot check. Enter a \
@@ -248,6 +272,13 @@ fn opencode_model_guard(model: Option<&str>) -> Result<(), String> {
              provider's model in the launcher."
                 .to_string(),
         );
+    }
+    if let Some(bad) = model.chars().find(|c| !is_model_id_char(*c)) {
+        return Err(format!(
+            "Refused: model '{model}' contains {bad:?}, which is not allowed in a model id. \
+             opencode rewrites placeholders such as {{env:NAME}} in its config, so the \
+             free-model guard only accepts ids made of letters, digits and - . _ : / ~ @ + #."
+        ));
     }
     if is_paid_openrouter_model(model) {
         return Err(format!(
@@ -1185,13 +1216,49 @@ fn write_private_file(path: &Path, body: &str) -> std::io::Result<()> {
     file.write_all(body.as_bytes())
 }
 
+/// The inline opencode config that keeps a session on the model the free-model
+/// guard judged, as the `OPENCODE_CONFIG_CONTENT` pair, or `None` without a model.
+///
+/// opencode v2 dropped the top-level `-m`, so a pane's model has to arrive as
+/// config, and v2 layers config. Measured on v2.3.0:
+///
+/// - A project's own `opencode.json` loads after `OPENCODE_CONFIG` and replaces
+///   its `model`. The inline layer loads last, after the project's.
+/// - An agent-level model beats a top-level `model` from every layer, and so
+///   does a custom default agent that carries one.
+///
+/// Pinning the model, the default agent and both visible built-in primary
+/// agents in the inline layer held against all of those, which is what `-m`
+/// did for a pane and still does for `opencode run`. Setting the variable also
+/// replaces one inherited from the shell that started Pantheon.
+///
+/// What it does not reach: a custom agent the user switches to by hand, a
+/// subagent or hidden agent given its own model, and `small_model`. Nor does it
+/// decide where an id is routed: a config layer can redefine a provider's
+/// endpoint, so the guard judges an id and not the service behind it. `-m`
+/// never reached any of those either.
+///
+/// A headless run receives the same variable beside its `-m`, so a project's
+/// own default agent is set aside there too. The value holds no secret,
+/// because an environment variable is readable more widely than the 0600
+/// session file.
+fn opencode_model_pin(model: Option<&str>) -> Option<(String, String)> {
+    let model = model.map(str::trim).filter(|m| !m.is_empty())?;
+    let pin = serde_json::json!({
+        "model": model,
+        "default_agent": "build",
+        "agents": {"build": {"model": model}, "plan": {"model": model}},
+    });
+    Some(("OPENCODE_CONFIG_CONTENT".to_string(), pin.to_string()))
+}
+
 fn agent_mcp_wiring(
     program: &str,
     session_id: &str,
     url: &str,
     token: Option<&str>,
     // Only opencode reads this: v2 has no launch flag for a pane's model, so
-    // it travels in the session config. The other CLIs take a flag.
+    // it travels in the inline config layer. The other CLIs take a flag.
     model: Option<&str>,
 ) -> (Vec<String>, Vec<(String, String)>) {
     let prog = program.to_ascii_lowercase();
@@ -1252,51 +1319,30 @@ fn agent_mcp_wiring(
         // token. The flag is valid before a subcommand and after `run` alike,
         // which is why one value serves the pane and the headless child.
         //
-        // The model rides in the same file because v2 dropped the top-level
-        // `-m`. Measured against v2.3.0: the config's `model` overrides the
-        // model opencode remembers from its last session, in the TUI and in
-        // `run`. That matters for the free-model guard, which judged this
-        // model and no other.
+        // The file holds the endpoint and token and nothing else. The model is
+        // pinned separately, in OPENCODE_CONFIG_CONTENT: see `opencode_model_pin`.
+        // That variable is set whether or not the file could be written, so a
+        // failed write costs the pane its MCP wiring, as for the other CLIs,
+        // but never its model.
         "opencode" => {
             let path = dir.join("opencode.json");
-            let standalone = vec!["--standalone".to_string()];
             let mut server = serde_json::json!({"type": "remote", "url": url});
             if let Some(t) = token {
                 server["headers"] = serde_json::json!({"Authorization": format!("Bearer {t}")});
             }
-            let mut config = serde_json::json!({
+            let config = serde_json::json!({
                 "$schema": "https://opencode.ai/config.json",
                 "mcp": {"pantheon": server},
             });
-            let model = model.map(str::trim).filter(|m| !m.is_empty());
-            if let Some(m) = model {
-                config["model"] = serde_json::json!(m);
-            }
+            let mut env: Vec<(String, String)> = opencode_model_pin(model).into_iter().collect();
             match write_private_file(&path, &config.to_string()) {
-                Ok(_) => (
-                    standalone,
-                    vec![(
-                        "OPENCODE_CONFIG".to_string(),
-                        path.to_string_lossy().to_string(),
-                    )],
-                ),
-                // No file means no MCP wiring, as for the other CLIs. The
-                // model must still be pinned, or the pane would start on
-                // whatever opencode last used, guard or no guard. It goes
-                // inline; the token never does.
-                Err(e) => {
-                    eprintln!("[pantheon] opencode config write failed: {e}");
-                    let env = model
-                        .map(|m| {
-                            vec![(
-                                "OPENCODE_CONFIG_CONTENT".to_string(),
-                                serde_json::json!({"model": m}).to_string(),
-                            )]
-                        })
-                        .unwrap_or_default();
-                    (standalone, env)
-                }
+                Ok(_) => env.push((
+                    "OPENCODE_CONFIG".to_string(),
+                    path.to_string_lossy().to_string(),
+                )),
+                Err(e) => eprintln!("[pantheon] opencode config write failed: {e}"),
             }
+            (vec!["--standalone".to_string()], env)
         }
         // Plain shells get no wiring — nothing to connect.
         _ => (vec![], vec![]),
@@ -1593,9 +1639,12 @@ async fn spawn_session_inner(
     // frontend is restoring a remembered pane. See `choose_worktree`.
     reuse_worktree: Option<worktree::Saved>,
     // Optional model override (e.g., "openrouter/free"). If provided, the
-    // corresponding flag is prepended to args.
+    // corresponding flag is prepended to args, except for an opencode pane:
+    // v2 has no top-level model flag, so its model is pinned by config instead
+    // (see `opencode_model_pin`).
     model: Option<String>,
-    // The model flag to use (e.g., "--model" for claude, "-m" for codex/opencode).
+    // The model flag to use (e.g., "--model" for claude, "-m" for codex, and
+    // "-m" for opencode's headless `run`).
     // Comes from the frontend's SessionType definition so there's a single
     // source of truth for which CLI uses which flag.
     model_flag: Option<String>,
@@ -3345,17 +3394,16 @@ mod tests {
     }
 
     #[test]
-    fn opencode_session_config_pins_the_model_the_guard_judged() {
-        // v2 dropped the top-level `-m`, so the config file is the only thing
-        // that stops a pane starting on whatever model opencode used last.
-        // The id is escaped as JSON rather than spliced in: it reaches here
-        // from a text field.
+    fn opencode_session_file_carries_the_endpoint_and_token_and_no_model() {
+        // The model is pinned in the inline layer alone (see the next test),
+        // so there is one place that decides it. The file holds what must stay
+        // private: the endpoint and its token.
         let (_, env) = agent_mcp_wiring(
             "opencode",
             "sess-model-oc",
             "http://127.0.0.1:1/mcp",
             Some("secret123"),
-            Some(r#" ollama/we"ird "#),
+            Some("ollama/llama3"),
         );
         let path = env
             .iter()
@@ -3364,12 +3412,79 @@ mod tests {
             .expect("opencode gets OPENCODE_CONFIG");
         let config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(config["model"], r#"ollama/we"ird"#);
+        assert!(config.get("model").is_none(), "{config}");
         assert_eq!(config["mcp"]["pantheon"]["url"], "http://127.0.0.1:1/mcp");
         assert_eq!(
             config["mcp"]["pantheon"]["headers"]["Authorization"],
             "Bearer secret123"
         );
+    }
+
+    #[test]
+    fn opencode_model_pin_rides_the_inline_layer_that_loads_last() {
+        // Measured on v2.3.0. A project's own opencode.json loads after
+        // OPENCODE_CONFIG and replaces its `model`. An agent-level model, or a
+        // custom default agent that carries one, beats a top-level `model`
+        // from every layer. The inline layer loads last, and pinning the
+        // model, the default agent and both visible built-in primary agents
+        // there held against all of those, which is what `-m` used to do for
+        // a pane. The guard judged one model; this keeps the pane on it.
+        let (_, env) = agent_mcp_wiring(
+            "opencode",
+            "sess-pin-oc",
+            "http://127.0.0.1:1/mcp",
+            Some("secret123"),
+            Some(r#" ollama/we"ird "#),
+        );
+        let inline = env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.clone())
+            .expect("opencode gets an inline model pin");
+        let pin: serde_json::Value = serde_json::from_str(&inline).unwrap();
+        // Trimmed like the guard trims it, and escaped rather than spliced:
+        // the id reaches here from a text field.
+        let model = r#"ollama/we"ird"#;
+        assert_eq!(pin["model"], model);
+        assert_eq!(pin["default_agent"], "build");
+        assert_eq!(pin["agents"]["build"]["model"], model);
+        assert_eq!(pin["agents"]["plan"]["model"], model);
+        // An environment variable is readable more widely than the 0600 file,
+        // so the endpoint and token never ride in it.
+        assert!(!inline.contains("secret123"), "{inline}");
+        assert!(pin.get("mcp").is_none(), "{inline}");
+    }
+
+    #[test]
+    fn opencode_pane_argv_built_from_the_real_wiring_has_no_model_flag() {
+        // The wiring and the launch spec normalize the program name
+        // separately. A Windows shim name must reach the opencode case in
+        // both, or the pane would get a `-m` that v2 rejects.
+        for program in ["opencode", "OpenCode.CMD", "opencode.exe"] {
+            let (args, env) = agent_mcp_wiring(
+                program,
+                "sess-argv-oc",
+                "http://127.0.0.1:1/mcp",
+                Some("secret123"),
+                Some("ollama/llama3"),
+            );
+            let spec = crate::headless::LaunchSpec::for_session(
+                std::path::PathBuf::from("/tmp"),
+                program.to_string(),
+                Vec::new(),
+                Some("ollama/llama3"),
+                Some("-m"),
+                args,
+                env,
+                "sess-argv-oc",
+                crate::headless::LaunchEndpoint::Dedicated {
+                    url: "http://127.0.0.1:1/mcp".to_string(),
+                    token: "secret123".to_string(),
+                },
+            );
+            assert_eq!(spec.args, ["--standalone"], "{program}");
+            assert_eq!(spec.model_args, ["-m", "ollama/llama3"], "{program}");
+        }
     }
 
     #[test]
@@ -3382,6 +3497,10 @@ mod tests {
             None,
         );
         assert_eq!(args, ["--standalone"]);
+        assert!(
+            !env.iter().any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT"),
+            "nothing to pin without a model"
+        );
         let path = env
             .iter()
             .find(|(k, _)| k == "OPENCODE_CONFIG")
@@ -3489,12 +3608,69 @@ mod tests {
     }
 
     #[test]
+    fn free_model_guard_judges_the_model_and_not_its_variant() {
+        // opencode v2 reads `provider/model#variant`. Everything after the `#`
+        // selects a variant of the model and is not part of its id, so a
+        // `:free` there says nothing about what the model costs.
+        assert!(is_paid_openrouter_model("openrouter/openai/gpt-4o#:free"));
+        assert!(is_paid_openrouter_model("openrouter/openai/gpt-4o#free"));
+        assert!(is_paid_openrouter_model("openrouter/openai/gpt-4o#x:free"));
+        assert!(!is_paid_openrouter_model("openrouter/any-model:free#high"));
+        assert!(!is_paid_openrouter_model("openrouter/free#high"));
+        assert!(!is_paid_openrouter_model("ollama/llama3#high"));
+        assert!(opencode_model_guard(Some("openrouter/openai/gpt-4o#:free")).is_err());
+    }
+
+    #[test]
     fn opencode_guard_requires_an_explicit_model() {
         // Without -m opencode falls back to config or its last-used model,
         // neither of which the guard can see, so the launch is refused.
         for missing in [None, Some(""), Some("   "), Some("\t\n")] {
             let err = opencode_model_guard(missing).unwrap_err();
             assert!(err.contains("needs an explicit model"), "{err}");
+        }
+    }
+
+    #[test]
+    fn opencode_guard_refuses_an_id_opencode_would_rewrite() {
+        // opencode expands `{env:NAME}` and `{file:path}` inside config values,
+        // the inline pin included (observed on v2.3.0: a pinned model of
+        // `{env:PM}` ran on whatever PM held). The guard would be judging a
+        // placeholder and the pane would start on its expansion, so an id is
+        // held to the characters real ids are made of.
+        for id in [
+            "{env:PM}",
+            "{file:~/m}",
+            "ollama/{env:PM}",
+            "ollama/llama3}",
+            "ollama/llama 3",
+            "ollama/$(id)",
+            "ollama/ll\u{e4}ma",
+        ] {
+            let err = opencode_model_guard(Some(id)).unwrap_err();
+            assert!(err.contains("not allowed in a model id"), "{id}: {err}");
+        }
+        // Every punctuation mark `opencode models` printed here (-./:_~), plus
+        // the variant separator and the usual version marks.
+        for id in [
+            "llama-small/gemma-4-12B-it-qat-UD-Q4_K_XL",
+            "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+            "ollama/llama3:latest#high",
+            "local/a~b",
+            "local/m@v1+x",
+            "  ollama/llama3  ",
+        ] {
+            assert!(opencode_model_guard(Some(id)).is_ok(), "{id}");
+        }
+    }
+
+    #[test]
+    fn opencode_guard_refuses_a_variant_with_no_model_before_it() {
+        // `#x` names a variant of no model. Observed on v2.3.0: opencode then
+        // ran on a model of its own choosing, which the guard never saw.
+        for id in ["#openrouter/openai/gpt-4o", " #high", "#"] {
+            let err = opencode_model_guard(Some(id)).unwrap_err();
+            assert!(err.contains("needs an explicit model"), "{id}: {err}");
         }
     }
 
