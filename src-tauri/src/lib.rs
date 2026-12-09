@@ -1190,6 +1190,9 @@ fn agent_mcp_wiring(
     session_id: &str,
     url: &str,
     token: Option<&str>,
+    // Only opencode reads this: v2 has no launch flag for a pane's model, so
+    // it travels in the session config. The other CLIs take a flag.
+    model: Option<&str>,
 ) -> (Vec<String>, Vec<(String, String)>) {
     let prog = program.to_ascii_lowercase();
     let prog = prog.trim_end_matches(".exe").trim_end_matches(".cmd");
@@ -1242,26 +1245,56 @@ fn agent_mcp_wiring(
             (args, env)
         }
         // OPENCODE_CONFIG is merged over the global config, not swapped for it.
+        //
+        // opencode v2 runs sessions on a shared background service by default,
+        // and that service does not read a per-process OPENCODE_CONFIG, so
+        // without `--standalone` the pane never sees its own endpoint or
+        // token. The flag is valid before a subcommand and after `run` alike,
+        // which is why one value serves the pane and the headless child.
+        //
+        // The model rides in the same file because v2 dropped the top-level
+        // `-m`. Measured against v2.3.0: the config's `model` overrides the
+        // model opencode remembers from its last session, in the TUI and in
+        // `run`. That matters for the free-model guard, which judged this
+        // model and no other.
         "opencode" => {
             let path = dir.join("opencode.json");
-            let headers = match token {
-                Some(t) => format!(r#","headers":{{"Authorization":"Bearer {t}"}}"#),
-                None => String::new(),
-            };
-            let body = format!(
-                r#"{{"$schema":"https://opencode.ai/config.json","mcp":{{"pantheon":{{"type":"remote","url":"{url}"{headers}}}}}}}"#
-            );
-            match write_private_file(&path, &body) {
+            let standalone = vec!["--standalone".to_string()];
+            let mut server = serde_json::json!({"type": "remote", "url": url});
+            if let Some(t) = token {
+                server["headers"] = serde_json::json!({"Authorization": format!("Bearer {t}")});
+            }
+            let mut config = serde_json::json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {"pantheon": server},
+            });
+            let model = model.map(str::trim).filter(|m| !m.is_empty());
+            if let Some(m) = model {
+                config["model"] = serde_json::json!(m);
+            }
+            match write_private_file(&path, &config.to_string()) {
                 Ok(_) => (
-                    vec![],
+                    standalone,
                     vec![(
                         "OPENCODE_CONFIG".to_string(),
                         path.to_string_lossy().to_string(),
                     )],
                 ),
+                // No file means no MCP wiring, as for the other CLIs. The
+                // model must still be pinned, or the pane would start on
+                // whatever opencode last used, guard or no guard. It goes
+                // inline; the token never does.
                 Err(e) => {
                     eprintln!("[pantheon] opencode config write failed: {e}");
-                    (vec![], vec![])
+                    let env = model
+                        .map(|m| {
+                            vec![(
+                                "OPENCODE_CONFIG_CONTENT".to_string(),
+                                serde_json::json!({"model": m}).to_string(),
+                            )]
+                        })
+                        .unwrap_or_default();
+                    (standalone, env)
                 }
             }
         }
@@ -1630,7 +1663,8 @@ async fn spawn_session_inner(
                 rollback.server = Some(server);
                 let model_str = model.as_deref().unwrap_or("");
                 shared.note_session(&session_id, &program, model_str);
-                let (args, env) = agent_mcp_wiring(&program, &session_id, &url, Some(&token));
+                let (args, env) =
+                    agent_mcp_wiring(&program, &session_id, &url, Some(&token), model.as_deref());
                 (
                     args,
                     env,
@@ -1648,7 +1682,8 @@ async fn spawn_session_inner(
                 eprintln!("[pantheon] session endpoint failed, using shared: {e}");
                 let model_str = model.as_deref().unwrap_or("");
                 shared.note_session(&session_id, &program, model_str);
-                let (args, env) = agent_mcp_wiring(&program, &session_id, &mcp.url, None);
+                let (args, env) =
+                    agent_mcp_wiring(&program, &session_id, &mcp.url, None, model.as_deref());
                 (args, env, headless::LaunchEndpoint::Shared)
             }
         };
@@ -3220,6 +3255,7 @@ mod tests {
             "sess-tok-claude",
             "http://127.0.0.1:1/mcp",
             Some("secret123"),
+            None,
         );
         let path = args
             .iter()
@@ -3254,6 +3290,7 @@ mod tests {
             "sess-tok-codex",
             "http://127.0.0.1:1/mcp",
             Some("secret123"),
+            None,
         );
         let joined = args.join(" ");
         assert!(
@@ -3276,6 +3313,7 @@ mod tests {
             "sess-tok-oc",
             "http://127.0.0.1:1/mcp",
             Some("secret123"),
+            None,
         );
         let path = env
             .iter()
@@ -3290,11 +3328,86 @@ mod tests {
     }
 
     #[test]
+    fn opencode_runs_standalone_so_its_session_config_is_read() {
+        // opencode v2 runs sessions on a shared background service by default,
+        // and that service does not read a per-process OPENCODE_CONFIG: the
+        // pane would never see its own endpoint or token. `--standalone` gives
+        // the pane a private server that does read it.
+        let (args, env) = agent_mcp_wiring(
+            "opencode",
+            "sess-standalone-oc",
+            "http://127.0.0.1:1/mcp",
+            Some("secret123"),
+            None,
+        );
+        assert_eq!(args, ["--standalone"]);
+        assert!(env.iter().any(|(k, _)| k == "OPENCODE_CONFIG"));
+    }
+
+    #[test]
+    fn opencode_session_config_pins_the_model_the_guard_judged() {
+        // v2 dropped the top-level `-m`, so the config file is the only thing
+        // that stops a pane starting on whatever model opencode used last.
+        // The id is escaped as JSON rather than spliced in: it reaches here
+        // from a text field.
+        let (_, env) = agent_mcp_wiring(
+            "opencode",
+            "sess-model-oc",
+            "http://127.0.0.1:1/mcp",
+            Some("secret123"),
+            Some(r#" ollama/we"ird "#),
+        );
+        let path = env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG")
+            .map(|(_, v)| v.clone())
+            .expect("opencode gets OPENCODE_CONFIG");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(config["model"], r#"ollama/we"ird"#);
+        assert_eq!(config["mcp"]["pantheon"]["url"], "http://127.0.0.1:1/mcp");
+        assert_eq!(
+            config["mcp"]["pantheon"]["headers"]["Authorization"],
+            "Bearer secret123"
+        );
+    }
+
+    #[test]
+    fn opencode_session_config_without_a_model_or_token_stays_loadable() {
+        let (args, env) = agent_mcp_wiring(
+            "opencode",
+            "sess-bare-oc",
+            "http://127.0.0.1:1/mcp",
+            None,
+            None,
+        );
+        assert_eq!(args, ["--standalone"]);
+        let path = env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG")
+            .map(|(_, v)| v.clone())
+            .expect("opencode gets OPENCODE_CONFIG");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(config.get("model").is_none(), "{config}");
+        assert!(
+            config["mcp"]["pantheon"].get("headers").is_none(),
+            "{config}"
+        );
+    }
+
+    #[test]
     fn no_token_means_no_auth_stanza_anywhere() {
         // The shared-endpoint fallback has no per-session secret to present.
         // It must still produce a config the agent can load, not one with an
         // empty or malformed Authorization header.
-        let (args, _) = agent_mcp_wiring("claude", "sess-tok-none", "http://127.0.0.1:1/mcp", None);
+        let (args, _) = agent_mcp_wiring(
+            "claude",
+            "sess-tok-none",
+            "http://127.0.0.1:1/mcp",
+            None,
+            None,
+        );
         let path = args
             .iter()
             .position(|a| a == "--mcp-config")
@@ -3304,8 +3417,13 @@ mod tests {
         assert!(!body.contains("Authorization"), "{body}");
         serde_json::from_str::<serde_json::Value>(&body).expect("still valid JSON without a token");
 
-        let (args, env) =
-            agent_mcp_wiring("codex", "sess-tok-none2", "http://127.0.0.1:1/mcp", None);
+        let (args, env) = agent_mcp_wiring(
+            "codex",
+            "sess-tok-none2",
+            "http://127.0.0.1:1/mcp",
+            None,
+            None,
+        );
         assert!(!args.join(" ").contains("bearer_token_env_var"));
         assert!(env.is_empty());
     }

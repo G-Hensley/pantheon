@@ -142,7 +142,7 @@ launch through arguments and environment only:
 |---|---|
 | Claude Code | `--mcp-config <per-session file>` (additive; your other MCP servers still load) |
 | Codex | `-c mcp_servers.pantheon.url=…` |
-| opencode | `OPENCODE_CONFIG=<per-session file>` (merged over your global config) |
+| opencode | `OPENCODE_CONFIG=<per-session file>` (merged over your global config) plus `--standalone`, because opencode v2's shared background service does not read a per-process config. The same file carries the pane's model: v2 has no launch flag for it |
 | Shell | none |
 
 Pantheon never writes to your global agent config. Because a port is only ever

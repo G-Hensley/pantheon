@@ -71,7 +71,15 @@ impl LaunchSpec {
             (Some(model), Some(flag)) => vec![flag.to_string(), model.to_string()],
             _ => Vec::new(),
         };
-        let mut args = model_args.clone();
+        // opencode v2 has no top-level model flag: `opencode -m <model>` exits
+        // 1 before the TUI starts. Its pane takes the model from the
+        // per-session config instead (see `agent_mcp_wiring`), while
+        // `opencode run` still takes `-m`, so `model_args` is kept for headless.
+        let mut args = if normalized_program(&program) == "opencode" {
+            Vec::new()
+        } else {
+            model_args.clone()
+        };
         args.extend(pane_args);
         args.extend(mcp_args.iter().cloned());
         mcp_env.push(("PANTHEON_SESSION".to_string(), session_id.to_string()));
@@ -853,7 +861,10 @@ fn build_claude_command(spec: &LaunchSpec, cli_session: &str, budget_usd: f64) -
 /// brief. Nothing the conductor wrote is ever placed on the command line.
 /// `opencode` has no `--mcp-config`-style flag: the pane's MCP wiring already
 /// lives in `spec.env` (`OPENCODE_CONFIG`, see `agent_mcp_wiring`), so it
-/// rides along for free. It has no CLI flag to cap spend the way Claude's
+/// rides along for free, and `spec.mcp_args` carries the `--standalone` that
+/// makes opencode v2 read it. v2 removed `run --dir` (it exits 1 on the flag),
+/// so the working directory is the child's cwd alone. It has no CLI flag to
+/// cap spend the way Claude's
 /// `--max-budget-usd` does. `HeadlessChild` therefore reads its JSONL stream
 /// incrementally and stops the process tree when cumulative `step_finish`
 /// cost exceeds the admitted `budget_usd`.
@@ -862,7 +873,6 @@ fn build_opencode_command(spec: &LaunchSpec) -> Command {
     command.arg("run");
     command.arg("--format").arg("json");
     command.args(&spec.model_args);
-    command.arg("--dir").arg(&spec.cwd);
     command.args(&spec.mcp_args);
     command.current_dir(&spec.cwd);
     command.envs(spec.env.iter().map(|(key, value)| (key, value)));
@@ -1540,7 +1550,8 @@ mod tests {
             Vec::new(),
             Some("ollama/llama3"),
             Some("-m"),
-            Vec::new(),
+            // What `agent_mcp_wiring` returns for opencode; see its arm in lib.rs.
+            vec!["--standalone".to_string()],
             vec![(
                 "OPENCODE_CONFIG".to_string(),
                 "/tmp/pantheon-session/opencode.json".to_string(),
@@ -1551,7 +1562,21 @@ mod tests {
     }
 
     #[test]
-    fn opencode_command_runs_json_format_with_model_and_dir_and_nothing_else() {
+    fn opencode_pane_argv_carries_no_model_flag_but_headless_keeps_it() {
+        // opencode v2 has no top-level model flag: `opencode -m <model>` exits
+        // 1 before the TUI starts. `-m` exists only on `opencode run`, so the
+        // pane argv must omit it while the headless argv keeps it. The pane's
+        // model travels in the per-session config instead.
+        let spec = opencode_spec(LaunchEndpoint::Dedicated {
+            url: "http://127.0.0.1:43123/mcp".to_string(),
+            token: "secret".to_string(),
+        });
+        assert_eq!(spec.args, ["--standalone"]);
+        assert_eq!(spec.model_args, ["-m", "ollama/llama3"]);
+    }
+
+    #[test]
+    fn opencode_command_runs_json_format_standalone_with_model_and_no_dir_flag() {
         let spec = opencode_spec(LaunchEndpoint::Dedicated {
             url: "http://127.0.0.1:43123/mcp".to_string(),
             token: "secret".to_string(),
@@ -1578,10 +1603,11 @@ mod tests {
                 "json",
                 "-m",
                 "ollama/llama3",
-                "--dir",
-                "/tmp/pantheon-session",
+                "--standalone",
             ]
         );
+        // opencode v2 removed `run --dir` and exits 1 on it. The working
+        // directory is the child's cwd, which is all v2 offers.
         assert_eq!(
             command.get_current_dir(),
             Some(std::path::Path::new("/tmp/pantheon-session"))
@@ -1640,7 +1666,8 @@ mod tests {
             Vec::new(),
             Some("ollama/llama3"),
             Some("-m"),
-            Vec::new(),
+            // As `agent_mcp_wiring` supplies it, so the argv is the real one.
+            vec!["--standalone".to_string()],
             Vec::new(),
             "sess-4",
             LaunchEndpoint::Dedicated {
