@@ -1,10 +1,12 @@
 // Owns the session-requests slice of app state: the last list snapshot read
 // from the backend, and the mutating calls (initialize/approve/deny/reset),
-// each ticketed the same way useDispatchBudget tickets conductor_state reads
-// — a poll that started before a reset (or before initialize_sessions'
-// startup barrier) must never be allowed to overwrite what came after it, no
-// matter how late that poll resolves. See useDispatchBudget.ts for the full
-// reasoning; the scheme here is the same one, applied to a different list.
+// each ticketed: a poll that started before a reset (or before
+// initialize_sessions' startup barrier) must never be allowed to overwrite
+// what came after it, no matter how late that poll resolves. Every read takes
+// a ticket before it starts, and a result is applied only if its ticket is
+// newer than the one already applied, so staleness is a permanent property
+// of a read rather than something that stops mattering once a reset
+// "finishes".
 import { useCallback, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
 import {
@@ -61,8 +63,10 @@ export type UseSessionRequests = {
   list: SessionRequestList;
   // Call immediately before starting a list read (each poll tick and each
   // session-requests-changed event); pass the returned ticket to
-  // applySnapshot once that read resolves. See useDispatchBudget's beginRead
-  // for why a plain in-flight boolean cannot do this job.
+  // applySnapshot once that read resolves. A boolean "is a reset in flight"
+  // cannot do this job: a read that started before a reset can still resolve
+  // arbitrarily late, after the reset and its own reconciling read have both
+  // finished, and by then there is no in-flight flag left to check.
   beginRead: () => number;
   applySnapshot: (next: SessionRequestList | null | undefined, ticket: number) => void;
   initialize: (restoredIds: string[]) => Promise<void>;

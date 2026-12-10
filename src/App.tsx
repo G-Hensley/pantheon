@@ -34,11 +34,11 @@ import {
   listSessionRequests,
   reserveSessionId,
   SESSION_TYPES,
+  type DispatchCapacity,
   type SavedWorktree,
   type SessionRequest,
   type SessionType,
 } from "./lib/ipc";
-import { useDispatchBudget } from "./lib/useDispatchBudget";
 import { useSessionRequests } from "./lib/useSessionRequests";
 import { useWorktreeEvents } from "./lib/useWorktreeEvents";
 import { useExitEvents } from "./lib/useExitEvents";
@@ -183,14 +183,11 @@ function App() {
   const [taskActivity, setTaskActivity] = useState<import("./lib/ipc").TaskActivity[]>([]);
   const [conductorTasks, setConductorTasks] = useState<import("./lib/ipc").ConductorTask[]>([]);
   const [conductorHalted, setConductorHalted] = useState(false);
-  // budget stays null until the first successful conductor_state read, and
-  // again whenever an older backend build hasn't grown the field yet:
-  // treated the same as "not known" rather than guessed at, since a wrong
-  // number here would misreport exhaustion. See src/lib/useDispatchBudget.ts
-  // for the reset call's pending/error handling and the ticket scheme that
-  // keeps a slow, pre-reset poll from ever overwriting a post-reset read,
-  // no matter how late it resolves.
-  const dispatchBudget = useDispatchBudget();
+  // Stays null until the first successful conductor_state read, and again
+  // whenever an older backend build hasn't grown the field yet: treated the
+  // same as "not known" rather than guessed at, since a wrong number here
+  // would misreport the app as full.
+  const [dispatchCapacity, setDispatchCapacity] = useState<DispatchCapacity | null>(null);
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(false);
   const [toasts, setToasts] = useState<string[]>([]); // dismissed task ids
@@ -345,11 +342,6 @@ function App() {
   useEffect(() => {
     let alive = true;
     const refresh = async () => {
-      // Ticketed before the await, not after: a reset that starts and
-      // finishes entirely during this call is what the ticket lets
-      // dispatchBudget.applySnapshot recognize below, however late this
-      // particular read turns out to resolve. See useDispatchBudget.ts.
-      const budgetTicket = dispatchBudget.beginRead();
       try {
         const s = await conductorState();
         if (alive) {
@@ -357,7 +349,7 @@ function App() {
           setConductorTasks(s.tasks);
           setTaskActivity(s.activity ?? []);
           setConductorHalted(s.halted);
-          dispatchBudget.applySnapshot(s.dispatch_budget, budgetTicket);
+          setDispatchCapacity(s.dispatch_capacity ?? null);
         }
       } catch {
         /* backend not ready */
@@ -371,10 +363,7 @@ function App() {
       clearInterval(poll);
       unlisten.then((f) => f());
     };
-    // dispatchBudget.beginRead and .applySnapshot both have a stable
-    // identity (see useDispatchBudget's own useCallback), so listing them
-    // here does not cause this effect to re-run on every render.
-  }, [dispatchBudget.beginRead, dispatchBudget.applySnapshot]);
+  }, []);
 
   // Same pattern as conductor-state above, applied to the session-request
   // queue: a poll plus the change event, both routed through the ticketed
@@ -831,10 +820,7 @@ const colorMap = useMemo(() => brainColorMap(brainList), [brainList]);
           onOpenDispatch={() => setDispatchOpen(true)}
           onOpenTasks={() => setTasksOpen(true)}
           panes={panes}
-          budget={dispatchBudget.budget}
-          onResetBudget={dispatchBudget.reset}
-          budgetResetPending={dispatchBudget.resetPending}
-          budgetResetError={dispatchBudget.resetError}
+          capacity={dispatchCapacity}
         />
       )}
 

@@ -197,8 +197,9 @@ drawer and can cancel it.
   close in `release_session` (`lib.rs:240`), and app exit (a `RunEvent::Exit`
   pass over `headless`) all go through the trait.
 - Quota. Each task is a fresh conversation paying the full system prompt;
-  `MAX_DISPATCHES` (`mcp.rs:322`, 40) bounds count and the budget bounds
-  cost.
+  `MAX_IN_FLIGHT` (`mcp.rs`, 40) bounds how many run at once and the budget
+  bounds the cost of each. Nothing bounds the total count over a run since the
+  lifetime dispatch allowance was replaced by that in-flight cap.
 - Silent denial. `--permission-prompts none` fails closed, so a task can end
   `done` after being refused the tool it needed; the JSON's turn count and
   denial text land in `result` so the conductor can tell.

@@ -251,16 +251,19 @@ exchange is kept on the task, so an answer given once is not asked again.
 - Only the conductor can dispatch, and the app assigns that role. An agent
   cannot claim it. Depth is bounded structurally: a dispatched agent is not
   the conductor, so it cannot dispatch onward.
-- An app-wide allowance of 40 dispatches bounds unattended delegation. The
-  conductor bar and MCP session roster show used and remaining dispatches.
-  This is a task count, separate from headless dollar budgets; it persists across
-  conversation turns, completed tasks, conductor changes and brain changes.
-  **Reset dispatch budget** renews the allowance without cancelling tasks or
-  changing whether dispatch is stopped. This is a human UI control, not an agent
-  MCP tool. App startup and the existing Resume action also renew the allowance.
+- At most 40 dispatched tasks can be queued or running at once in the loaded
+  project, which bounds how much unattended work is open at a time. A slot
+  frees by itself when a task finishes, is cancelled, or loses its pane, so
+  there is nothing to reset. A task that a live pane sits silent on keeps its
+  slot until it is cancelled or the pane closes. The conductor bar and MCP
+  session roster show how many are in flight and how many slots are free. Work
+  that is submitted and awaiting review does not hold a slot.
+- Nothing limits how many tasks a run dispatches in total, or what headless
+  tasks cost in total: each headless task has its own dollar budget, and a
+  conductor that keeps dispatching as tasks finish runs until **Stop**.
 - **Stop** halts dispatch and cancels pending and queued work, including active
-  headless attempts. Use Reset dispatch budget when only the allowance needs
-  renewing. A task older than 20 minutes is relabelled overdue, but that is a reporting
+  headless attempts, which also frees their slots. A task older than 20 minutes
+  is relabelled overdue, but that is a reporting
   signal only: nothing is terminated, the agent process keeps running, and a
   late result is still accepted.
 - A task whose target pane's process has exited is marked `abandoned`, which is

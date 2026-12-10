@@ -2211,19 +2211,22 @@ struct ConductorState {
     halted: bool,
     tasks: Vec<mcp::Task>,
     activity: Vec<fleet::TaskActivity>,
-    dispatch_budget: mcp::DispatchBudget,
+    dispatch_capacity: mcp::DispatchCapacity,
 }
 
 #[tauri::command]
 fn conductor_state(shared: State<'_, Arc<mcp::Shared>>) -> ConductorState {
     let tasks = shared.observed_tasks_snapshot();
     let activity = shared.task_activity_snapshot(&tasks);
+    // From the same snapshot the bar renders its task counts from, so the
+    // two can never disagree within one read.
+    let dispatch_capacity = mcp::DispatchCapacity::of(&tasks);
     ConductorState {
         conductor: shared.conductor(),
         halted: shared.is_halted(),
         tasks,
         activity,
-        dispatch_budget: shared.dispatch_budget(),
+        dispatch_capacity,
     }
 }
 
@@ -2238,12 +2241,6 @@ fn set_conductor(shared: State<'_, Arc<mcp::Shared>>, name: Option<String>) {
 #[tauri::command]
 fn halt_conductor(shared: State<'_, Arc<mcp::Shared>>, halted: bool) {
     shared.set_halted(halted);
-}
-
-/// Human control on the webview IPC surface, never an agent-facing MCP tool.
-#[tauri::command]
-fn reset_dispatch_budget(shared: State<'_, Arc<mcp::Shared>>) -> mcp::DispatchBudget {
-    shared.reset_dispatch_budget()
 }
 
 /// Let a human dispatch a task to a live agent session directly from the UI,
@@ -2331,7 +2328,6 @@ pub fn run() {
             conductor_state,
             set_conductor,
             halt_conductor,
-            reset_dispatch_budget,
             set_project,
             project_is_repo,
             init_project_repo,
