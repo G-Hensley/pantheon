@@ -251,8 +251,11 @@ exchange is kept on the task, so an answer given once is not asked again.
 - Only the conductor can dispatch, and the app assigns that role. An agent
   cannot claim it. Depth is bounded structurally: a dispatched agent is not
   the conductor, so it cannot dispatch onward.
-- At most 40 dispatched tasks can be queued or running at once in the loaded
-  project, which bounds how much unattended work is open at a time. A slot
+- New dispatch is refused once 40 dispatched tasks are queued or running in the
+  loaded project, which bounds how much unattended work is open at a time. A
+  review rejection reopens a task without being refused, so the count can pass
+  40 (the bar then reads 41/40); new dispatch stays refused until it falls back
+  under. A slot
   frees by itself when a task finishes, is cancelled, or loses its pane, so
   there is nothing to reset. A task that a live pane sits silent on keeps its
   slot until it is cancelled or the pane closes. The conductor bar and MCP
