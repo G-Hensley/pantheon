@@ -572,13 +572,21 @@ fn parse_claude_model_catalog(raw: &str) -> Vec<ClaudeModel> {
 /// Claude Code's config directory: `CLAUDE_CONFIG_DIR` when set, otherwise
 /// `.claude` under the user's home.
 fn claude_config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+    claude_config_dir_from(|name| std::env::var_os(name), cfg!(windows))
+}
+
+/// `claude_config_dir` over a given environment lookup. An empty value
+/// counts as unset; the home variable is `USERPROFILE` on Windows and `HOME`
+/// elsewhere.
+fn claude_config_dir_from(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    if let Some(dir) = set("CLAUDE_CONFIG_DIR") {
         return Some(PathBuf::from(dir));
     }
-    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(home)
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".claude"))
+    set(if windows { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".claude"))
 }
 
 /// The most recently written Claude Code CLI catalog cache in `dir`, if any.
@@ -2738,15 +2746,15 @@ mod tests {
     }
 
     use super::{
-        agent_mcp_wiring, build_command, choose_worktree, claude_models_in,
+        agent_mcp_wiring, build_command, choose_worktree, claude_config_dir_from, claude_models_in,
         claude_uses_another_provider, compatible_app_data_dir, delivery_allowance_ms, is_agent_cli,
         is_codex, is_opencode, is_paid_openrouter_model, list_models, migrate_legacy_dir,
         opencode_model_guard, parse_and_filter_codex_models, parse_and_filter_models,
         parse_claude_model_catalog, ready_to_submit, requested_host, resolve_isolation,
         run_with_timeout, submit_ceiling_ms, submit_floor_ms, validate_human_dispatch, worktree,
         ActiveHeadless, ClaudeModel, IsolationReason, SessionManager, SpawnErrorKind,
-        SpawnRollback, CODEX_TOKEN_ENV, SUBMIT_BYTES_PER_MS, SUBMIT_CEILING_MS,
-        SUBMIT_DELIVERY_CAP_MS, SUBMIT_FLOOR_MS, SUBMIT_QUIET_MS,
+        SpawnRollback, CLAUDE_CATALOG_MAX_BYTES, CODEX_TOKEN_ENV, SUBMIT_BYTES_PER_MS,
+        SUBMIT_CEILING_MS, SUBMIT_DELIVERY_CAP_MS, SUBMIT_FLOOR_MS, SUBMIT_QUIET_MS,
     };
     use std::fs;
     use std::process::Command;
@@ -4194,6 +4202,90 @@ mod tests {
             claude_models_in(dir.path()),
             vec![claude_model("opus", "From B")]
         );
+    }
+
+    #[test]
+    fn claude_models_in_skips_an_oversized_catalog_and_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache").join("model-catalog");
+        std::fs::create_dir_all(&cache).unwrap();
+        let catalog = |name: &str| {
+            format!(
+                r#"{{"catalog": {{"config": {{"models": [{{"id": "m", "name": "{name}"}}],
+                    "provider_alias_targets": {{"opus": {{"default": "m"}}}}}}}}}}"#
+            )
+        };
+        // Valid JSON, one byte over the cap once padded, and the newest file.
+        let mut oversized = catalog("Too Big");
+        let padding = CLAUDE_CATALOG_MAX_BYTES as usize + 1 - oversized.len();
+        oversized.push_str(&" ".repeat(padding));
+        std::fs::write(cache.join("z-big-cc.json"), oversized).unwrap();
+        // A directory with a catalog's name is not a catalog.
+        std::fs::create_dir(cache.join("zz-dir-cc.json")).unwrap();
+
+        let small = cache.join("a-small-cc.json");
+        std::fs::write(&small, catalog("Small")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&small)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+
+        assert_eq!(
+            claude_models_in(dir.path()),
+            vec![claude_model("opus", "Small")]
+        );
+
+        // With only the oversized file and the directory left, there are no names.
+        std::fs::remove_file(&small).unwrap();
+        assert!(claude_models_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn claude_config_dir_from_prefers_the_override_then_the_home_directory() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        assert_eq!(
+            claude_config_dir_from(
+                env(&[
+                    ("CLAUDE_CONFIG_DIR", "/elsewhere"),
+                    ("HOME", "/home/someone")
+                ]),
+                false
+            ),
+            Some(PathBuf::from("/elsewhere"))
+        );
+        // An empty override is no override.
+        assert_eq!(
+            claude_config_dir_from(
+                env(&[("CLAUDE_CONFIG_DIR", ""), ("HOME", "/home/someone")]),
+                false
+            ),
+            Some(Path::new("/home/someone").join(".claude"))
+        );
+        // Each platform reads its own home variable and ignores the other's.
+        let both: &[(&str, &str)] = &[("HOME", "/unix-home"), ("USERPROFILE", "/windows-home")];
+        assert_eq!(
+            claude_config_dir_from(env(both), false),
+            Some(Path::new("/unix-home").join(".claude"))
+        );
+        assert_eq!(
+            claude_config_dir_from(env(both), true),
+            Some(Path::new("/windows-home").join(".claude"))
+        );
+        assert_eq!(
+            claude_config_dir_from(env(&[("HOME", "/unix-home")]), true),
+            None
+        );
+        assert_eq!(claude_config_dir_from(env(&[("HOME", "")]), false), None);
+        assert_eq!(claude_config_dir_from(env(&[]), false), None);
     }
 
     #[test]

@@ -54,6 +54,41 @@ describe("useModelCatalog", () => {
     });
   });
 
+  it("keeps a CLI's earlier list and records its error when its fetch fails", async () => {
+    vi.mocked(listModels).mockImplementation(async (program) =>
+      program === "codex" ? ["codex-a"] : ["opencode-a"],
+    );
+    const { result } = renderHook(useModelCatalog);
+    await act(async () => {});
+    expect(result.current.catalog.codex).toEqual({ models: ["codex-a"], loading: false });
+
+    // A string, an Error, and anything else each give a message.
+    for (const [thrown, message] of [
+      ["codex debug models failed", "codex debug models failed"],
+      [new Error("codex unavailable"), "codex unavailable"],
+      [{ code: 7 }, "Failed to list models"],
+    ] as const) {
+      vi.mocked(listModels).mockImplementation(async (program) => {
+        if (program === "codex") throw thrown;
+        return ["opencode-b"];
+      });
+      await act(async () => result.current.refresh());
+      expect(result.current.catalog.codex).toEqual({
+        models: ["codex-a"],
+        loading: false,
+        error: message,
+      });
+      // The other CLI's fetch is unaffected.
+      expect(result.current.catalog.opencode).toEqual({ models: ["opencode-b"], loading: false });
+      expect(result.current.loading).toBe(false);
+    }
+
+    // A later success clears the error.
+    vi.mocked(listModels).mockImplementation(async () => ["fresh"]);
+    await act(async () => result.current.refresh());
+    expect(result.current.catalog.codex).toEqual({ models: ["fresh"], loading: false });
+  });
+
   it("leaves claude out, with no error, when its catalog is empty or fails", async () => {
     vi.mocked(listModels).mockResolvedValue([]);
     vi.mocked(listClaudeModels).mockResolvedValue([]);
