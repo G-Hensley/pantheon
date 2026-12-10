@@ -221,6 +221,35 @@ describe("<SessionLauncher>", () => {
     expect(within(item).getByRole("textbox")).toHaveValue("openrouter/free");
   });
 
+  it("moves a remembered opencode id out of Custom once a later fetch lists it", async () => {
+    localStorage.setItem("pantheon.model:opencode", "openrouter/free");
+    try {
+      let resolveOpencode: (ids: string[]) => void = () => {};
+      vi.mocked(listModels).mockImplementation((p) =>
+        p === "opencode"
+          ? new Promise<string[]>((resolve) => { resolveOpencode = resolve; })
+          : Promise.resolve([]),
+      );
+      render(
+        <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
+      );
+      const item = screen
+        .getByText("opencode", { selector: ".ll-label" })
+        .closest<HTMLElement>(".launcher-item")!;
+      // Not listed yet, so the remembered id sits in the Custom input.
+      expect(within(item).getByRole("textbox")).toHaveValue("openrouter/free");
+
+      await act(async () => resolveOpencode(["other/model", "openrouter/free"]));
+
+      // The operator has not touched the row, so it now shows the listed id
+      // selected and the Custom input is gone.
+      expect(within(item).getByRole<HTMLSelectElement>("combobox")).toHaveValue("openrouter/free");
+      expect(within(item).queryByRole("textbox")).toBeNull();
+    } finally {
+      localStorage.removeItem("pantheon.model:opencode");
+    }
+  });
+
   it("shows Config default and Custom for codex before its model fetch resolves", () => {
     // codex is a dynamic CLI like opencode, but its leading options
     // ("Config default") must be there immediately, not only once the fetch
