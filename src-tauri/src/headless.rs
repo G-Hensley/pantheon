@@ -1601,6 +1601,40 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_model_reaches_no_cli_as_an_empty_flag_value() {
+        // A blank model means "none chosen", so this layer drops the flag for
+        // every program instead of passing `--model ""`. claude and codex then
+        // run on their own default. opencode never gets that far in
+        // production: the free-model guard refuses a blank model before
+        // launch, so it is covered here only as this function's own contract.
+        for (program, flag) in [("claude", "--model"), ("codex", "-m"), ("opencode", "-m")] {
+            for blank in ["", "   ", "\t"] {
+                let spec = LaunchSpec::for_session(
+                    PathBuf::from("/tmp"),
+                    program.to_string(),
+                    Vec::new(),
+                    Some(blank),
+                    Some(flag),
+                    vec!["--standalone".to_string()],
+                    Vec::new(),
+                    "sess-blank-model",
+                    LaunchEndpoint::Dedicated {
+                        url: "http://127.0.0.1:43123/mcp".to_string(),
+                        token: "secret".to_string(),
+                    },
+                );
+                assert!(
+                    spec.model_args.is_empty(),
+                    "{program} {blank:?}: {:?}",
+                    spec.model_args
+                );
+                // Only the wiring argument is left: no flag, no empty value.
+                assert_eq!(spec.args, ["--standalone"], "{program} {blank:?}");
+            }
+        }
+    }
+
+    #[test]
     fn opencode_command_runs_json_format_standalone_with_model_and_no_dir_flag() {
         let spec = opencode_spec(LaunchEndpoint::Dedicated {
             url: "http://127.0.0.1:43123/mcp".to_string(),
