@@ -534,6 +534,12 @@ fn parse_claude_model_catalog(raw: &str) -> Vec<ClaudeModel> {
                 .collect()
         })
         .unwrap_or_default();
+    // Position of each id's first listing, built once so that naming the
+    // aliases is not a scan of the model list per alias.
+    let mut position_of: HashMap<&str, usize> = HashMap::with_capacity(models.len());
+    for (position, (id, _)) in models.iter().enumerate() {
+        position_of.entry(id).or_insert(position);
+    }
     let Some(targets) = config["provider_alias_targets"].as_object() else {
         return Vec::new();
     };
@@ -550,7 +556,7 @@ fn parse_claude_model_catalog(raw: &str) -> Vec<ClaudeModel> {
             let id = target["default"]
                 .as_str()
                 .filter(|id| !id.trim().is_empty())?;
-            let found = models.iter().position(|(listed, _)| *listed == id);
+            let found = position_of.get(id).copied();
             let name = found
                 .and_then(|i| models[i].1)
                 .map(str::trim)
@@ -4088,6 +4094,28 @@ mod tests {
                 claude_model("sonnet", "claude-sonnet-9"),
                 claude_model("alpha", "claude-alpha-1"),
                 claude_model("zeta", "claude-zeta-1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_claude_model_catalog_uses_the_first_listing_of_a_repeated_id() {
+        let raw = r#"{"catalog": {"config": {
+            "models": [
+                {"id": "claude-sonnet-9", "name": "Sonnet 9"},
+                {"id": "claude-opus-9", "name": "Opus 9"},
+                {"id": "claude-sonnet-9", "name": "Sonnet 9 again"}
+            ],
+            "provider_alias_targets": {
+                "opus": {"default": "claude-opus-9"},
+                "sonnet": {"default": "claude-sonnet-9"}
+            }
+        }}}"#;
+        assert_eq!(
+            parse_claude_model_catalog(raw),
+            vec![
+                claude_model("sonnet", "Sonnet 9"),
+                claude_model("opus", "Opus 9"),
             ]
         );
     }
