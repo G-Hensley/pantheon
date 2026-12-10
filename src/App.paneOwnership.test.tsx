@@ -86,7 +86,7 @@ vi.mock("./lib/ipc", async () => {
       conductor: null,
       halted: false,
       tasks: [],
-      dispatch_budget: { used: 0, limit: 10, remaining: 10 },
+      dispatch_capacity: { in_flight: 0, limit: 10, free: 10 },
     })),
     setConductor: vi.fn(async () => undefined),
     haltConductor: vi.fn(async () => undefined),

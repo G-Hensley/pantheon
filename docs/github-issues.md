@@ -138,7 +138,7 @@ is already over. While this handoff stays staged, no Project field value
 carries operative tracking authority yet, regardless of its literal current
 value. Once activation is recorded and, separately, that missing
 observation is recorded against a disposable, isolated test fixture, never
-a live in-use workspace or its real dispatch budget, reassess each issue's
+a live in-use workspace or its real dispatch capacity, reassess each issue's
 acceptance and closure on its own merits.
 
 For PR-delivered work, use the checker with the intended base and every

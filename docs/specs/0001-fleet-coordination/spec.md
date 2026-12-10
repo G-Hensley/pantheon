@@ -90,8 +90,8 @@ session approvals. Native CLI approval state MUST NOT be inferred from these fac
 ## Constraints
 
 Use additive journal fields with defaults for older records. Preserve existing
-task access rules, brain isolation, dispatch budget and Stop behavior. Verification
-must not use the running application's journal, panes, or real dispatch allowance.
+task access rules, brain isolation, dispatch capacity and Stop behavior. Verification
+must not use the running application's journal, panes, or real dispatch capacity.
 
 ## Out of Scope
 

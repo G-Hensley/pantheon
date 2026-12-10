@@ -591,7 +591,7 @@ pub const STATUS_BLOCKED: &str = "blocked";
 pub const STATUS_QUEUED: &str = "queued";
 
 /// How many tasks may sit queued behind one pane at once. A ceiling for the
-/// same reason `MAX_DISPATCHES` and `MAX_QUESTIONS_PER_TASK` are: a
+/// same reason `MAX_IN_FLIGHT` and `MAX_QUESTIONS_PER_TASK` are: a
 /// conductor that keeps dispatching to a pane that never catches up should
 /// be told to stop and reconsider, not let the queue grow without limit.
 const QUEUE_CAP: usize = 3;
@@ -600,7 +600,7 @@ const QUEUE_CAP: usize = 3;
 ///
 /// A pane that can interrupt the conductor can do so in a loop, and the
 /// conductor's context is the scarce resource in a long session. Same reasoning
-/// as `MAX_DISPATCHES`, and the same shape of answer: a hard ceiling that
+/// as `MAX_IN_FLIGHT`, and the same shape of answer: a hard ceiling that
 /// refuses rather than a heuristic that hopes.
 const MAX_QUESTIONS_PER_TASK: usize = 5;
 
@@ -673,22 +673,77 @@ fn append_record(dir: &Path, record: &StoreRecord) -> std::io::Result<()> {
 
 /// Guardrails. Note that depth is bounded structurally: only the conductor may
 /// dispatch, so a dispatched agent cannot dispatch onward.
-const MAX_DISPATCHES: u32 = 40;
+///
+/// How many dispatched tasks may be queued or running at once. This bounds
+/// how much unattended work can be open at one time, not how much may ever
+/// be dispatched: a slot comes back by itself when a task leaves the states
+/// `is_in_flight` names, so there is nothing for a human to reset.
+///
+/// The count is over the loaded project's task list, like pane occupancy
+/// and the per-pane queue: `load_project_storage` swaps that list on a
+/// project switch, so another project's open tasks are not counted here.
+const MAX_IN_FLIGHT: usize = 40;
 
-/// App-wide, in-memory allowance since the last human reset or Resume.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct DispatchBudget {
-    pub used: u32,
-    pub limit: u32,
-    pub remaining: u32,
+/// Whether a task in `status` holds one of the `MAX_IN_FLIGHT` slots: it is
+/// waiting for its target (`queued`) or its target owes work on it
+/// (`pending`, `overdue`, `blocked`, `rework`).
+///
+/// `in_review` is open but deliberately not counted. Its work is already
+/// submitted, so nothing is queued or running for it, and a pane task in
+/// review is the one open state that outlives both its pane and an app
+/// restart: `abandon_lost` and `recover_pane_tasks_on_load` preserve it.
+/// Counting it would let unreviewed work from an earlier run hold slots
+/// until a human cleared them, which is the manual reset this cap replaced.
+///
+/// Every status counted here ends without a reset: the task finishes or is
+/// cancelled, or its pane closes (`abandon_lost`), or the app restarts
+/// (`recover_pane_tasks_on_load`, `abandon_headless_on_load`). Stop frees
+/// only `pending` and `queued` pane work and open headless work. A slot can
+/// still be held for as long as a live pane sits silent on its task;
+/// `cancel_task` or closing the pane ends that.
+fn is_in_flight(status: &str) -> bool {
+    matches!(
+        status,
+        "pending" | "overdue" | "rework" | STATUS_BLOCKED | STATUS_QUEUED
+    )
 }
 
-impl DispatchBudget {
-    fn new(used: u32) -> Self {
+fn in_flight_count(tasks: &[Task]) -> usize {
+    tasks.iter().filter(|t| is_in_flight(&t.status)).count()
+}
+
+/// What a caller is told when `MAX_IN_FLIGHT` is reached. One wording for
+/// dispatch and for reviving an abandoned task, so the conductor reads the
+/// same move either way. `in_flight` is the real count, which a review
+/// rejection can leave above the limit.
+fn in_flight_refusal(in_flight: usize) -> String {
+    format!(
+        "Dispatch capacity is full: {in_flight} tasks are queued or running and the limit is \
+         {MAX_IN_FLIGHT}. A slot frees by itself when a task finishes or is cancelled. To free \
+         one sooner: collect finished work with wait_for_tasks, answer a blocked task with \
+         answer_question, or cancel work that is no longer needed with cancel_task. Then try again."
+    )
+}
+
+/// Dispatch capacity for the loaded project, derived from its task list on
+/// every read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DispatchCapacity {
+    pub in_flight: usize,
+    pub limit: usize,
+    /// Carried rather than left for a reader to compute: review rejections
+    /// (`in_review` back to `rework`) are not admissions and can lift
+    /// `in_flight` above `limit`, where a subtraction would underflow.
+    pub free: usize,
+}
+
+impl DispatchCapacity {
+    pub fn of(tasks: &[Task]) -> Self {
+        let in_flight = in_flight_count(tasks);
         Self {
-            used,
-            limit: MAX_DISPATCHES,
-            remaining: MAX_DISPATCHES.saturating_sub(used),
+            in_flight,
+            limit: MAX_IN_FLIGHT,
+            free: MAX_IN_FLIGHT.saturating_sub(in_flight),
         }
     }
 }
@@ -775,10 +830,10 @@ pub struct DispatchOutcome {
 /// more than one would refuse. Kept pure (no lock, no I/O) so it's testable
 /// without a live `Shared`, which needs a real `AppHandle` to construct.
 ///
-/// The dispatch budget is deliberately NOT one of these checks: consuming it
-/// has to be atomic with checking it (or two concurrent dispatches could both
-/// pass), so `dispatch_task` calls `take_dispatch_budget` itself, last, under
-/// its own lock.
+/// The in-flight cap is deliberately NOT one of these checks: counting open
+/// tasks has to be atomic with adding one (or two concurrent dispatches could
+/// both pass), so `enqueue_within_cap` checks it itself, under the same
+/// `tasks` lock hold that pushes the new task.
 ///
 /// `injection` reaches the flat, non-headless branch of
 /// `dispatch_mode_precheck` (`oversize_refusal`, bounded by
@@ -922,7 +977,7 @@ impl Notifier {
 pub const MAX_OUTSTANDING_REQUESTS: usize = 3;
 
 /// Total requests admitted per app run, until a human reset. Bounds the whole
-/// feature for the lifetime of the process the way `MAX_DISPATCHES` does.
+/// feature for the lifetime of the process.
 pub const MAX_ADMITTED_REQUESTS: u32 = 10;
 
 /// Terminal records kept for reading back. Evicting the oldest terminal record
@@ -1374,7 +1429,6 @@ pub struct Shared {
     /// Global kill-switch for all dispatch.
     halted: Mutex<bool>,
     tasks: Mutex<Vec<Task>>,
-    dispatches: Mutex<u32>,
     /// Gates every terminal write, separately from `tasks`. `set_halted`
     /// takes this exclusively while it flips the flag and cancels, so a
     /// delivery path holding it as a reader cannot have Stop land between
@@ -2180,15 +2234,14 @@ impl Shared {
     #[inline(always)]
     fn hit_test_seam(&self, _label: &str) {}
 
-    /// Check `target`'s queued depth against `QUEUE_CAP`, charge the
-    /// dispatch budget, and push the new task, all in the same `tasks`-lock
-    /// hold: a separate check-then-act let two concurrent dispatches each
-    /// observe the same depth one below the cap, each pass, and together
-    /// push it two over. The budget charge sits between the cap check and
-    /// the push, in that order, so a refusal from either still costs
-    /// nothing and journals nothing, matching every other dispatch
-    /// precheck; the cap is checked first so a queue-full refusal never
-    /// spends a unit of budget it is about to hand back unused. `build`
+    /// Check `target`'s queued depth against `QUEUE_CAP` and the project's
+    /// open count against `MAX_IN_FLIGHT`, then push the new task, all in
+    /// the same `tasks`-lock hold: a separate check-then-act let two
+    /// concurrent dispatches each observe the same depth one below a cap,
+    /// each pass, and together push it two over. A refusal from either
+    /// check costs nothing and journals nothing, matching every other
+    /// dispatch precheck; the per-target check comes first because it names
+    /// the more specific move (pick another pane). `build`
     /// gets whether `target` is occupied, since that decides the new
     /// task's status (`pending` vs queued) and can only be answered
     /// honestly from inside this same lock hold too, for the same reason.
@@ -2213,15 +2266,9 @@ impl Shared {
             // the push below, both still under this same `tasks` lock hold;
             // see `test_seam`.
             self.hit_test_seam("enqueue_within_cap");
-            if !self.take_dispatch_budget() {
-                return (
-                    Err(format!(
-                        "App-wide dispatch budget exhausted ({MAX_DISPATCHES} dispatches). \
-                         Ask the human to use Reset dispatch budget in the conductor bar; \
-                         it renews the allowance without cancelling tasks or changing Stop/Resume state."
-                    )),
-                    Vec::new(),
-                );
+            let in_flight = in_flight_count(tasks);
+            if in_flight >= MAX_IN_FLIGHT {
+                return (Err(in_flight_refusal(in_flight)), Vec::new());
             }
             let occupied = is_occupied(tasks, target) || self.headless_busy(target);
             let t = build(occupied);
@@ -2231,10 +2278,11 @@ impl Shared {
         })
     }
 
-    /// Stop halts all dispatch immediately; clearing it also refreshes the
-    /// budget and resumes delivery, since a pane could have been freed
-    /// while halted with nothing able to act on it (`drain_pane` refuses to
-    /// type while halted).
+    /// Stop halts all dispatch immediately; clearing it resumes delivery,
+    /// since a pane could have been freed while halted with nothing able to
+    /// act on it (`drain_pane` refuses to type while halted). Stop needs no
+    /// separate step to give capacity back: cancelling pending and queued
+    /// work is what frees `MAX_IN_FLIGHT` slots.
     pub fn set_halted(&self, v: bool) {
         {
             // Outside `delivery`, so there is one global order: lifecycle
@@ -2280,8 +2328,6 @@ impl Shared {
                     for pane in panes {
                         let _ = self.engine.kill_headless_for_pane(&pane);
                     }
-                } else {
-                    *self.dispatches.lock().unwrap() = 0;
                 }
             }
             if v {
@@ -2384,20 +2430,12 @@ impl Shared {
             .collect()
     }
 
-    pub fn dispatch_budget(&self) -> DispatchBudget {
-        DispatchBudget::new(*self.dispatches.lock().unwrap())
-    }
-
-    /// Human IPC only: renew the allowance without cancelling tasks or resuming.
-    /// No delivery, task, or halt lock is needed; admissions serialize on the
-    /// same counter mutex. Notify after releasing it so a UI refresh can read it.
-    pub fn reset_dispatch_budget(&self) -> DispatchBudget {
-        let budget = {
-            *self.dispatches.lock().unwrap() = 0;
-            DispatchBudget::new(0)
-        };
-        self.app.emit("conductor-changed");
-        budget
+    /// The capacity as the task list stands right now. A plain read: it does
+    /// not settle tasks on dead panes first, so a caller that wants that
+    /// reflected reconciles before calling (the roster and `conductor_state`
+    /// both already do).
+    pub fn dispatch_capacity(&self) -> DispatchCapacity {
+        DispatchCapacity::of(&self.tasks.lock().unwrap())
     }
 
     // --- conductor-requested sessions (jz8nsh) --------------------------------
@@ -3191,16 +3229,6 @@ impl Shared {
         self.allocator.lock().unwrap().reserve()
     }
 
-    /// Consume one unit of dispatch budget; false when exhausted.
-    fn take_dispatch_budget(&self) -> bool {
-        let mut n = self.dispatches.lock().unwrap();
-        if *n >= MAX_DISPATCHES {
-            return false;
-        }
-        *n += 1;
-        true
-    }
-
     /// Ids of panes whose agent process is still running.
     ///
     /// Everything that has to decide "is anyone there" goes through this rather
@@ -3469,14 +3497,14 @@ impl Shared {
         let live = self.reconcile_abandoned();
         let target_is_live = live.iter().any(|i| i == target);
 
-        // Before the budget and before the task is recorded, like every other
+        // Before a slot is taken and before the task is recorded, like every other
         // refusal here: a dispatch naming an impossible reviewer should cost
         // nothing and leave nothing to collect.
         let reviewer = choose_reviewer(reviewer, from, target, &live, &self.sessions_snapshot())?;
 
         // Built before the gate because the size rule needs the finished
         // injection, and the id is part of what it measures. Nothing here
-        // mutates: every refusal below still costs no budget and records no
+        // mutates: every refusal below still takes no slot and records no
         // task, which `a_refused_dispatch_charges_nothing_and_records_nothing`
         // holds us to.
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -3490,7 +3518,7 @@ impl Shared {
             }
         }
         // Startup admission for panes a session request created, after the
-        // identity and liveness rules and still before the budget, so a pane
+        // identity and liveness rules and still before the cap check, so a pane
         // that is merely too early costs nothing and records no task.
         self.admit_request_pane_dispatch(target)?;
         let budget_usd = if headless {
@@ -3519,7 +3547,7 @@ impl Shared {
         let pane_lock = self.pane_delivery_lock(target);
         let pane_gate = pane_lock.lock().unwrap();
 
-        // The queue cap and the dispatch budget are both checked inside
+        // The queue cap and the in-flight cap are both checked inside
         // `enqueue_within_cap`, atomically with the task's creation; see
         // its doc comment for why a separate check beforehand (this
         // function's previous shape) let two concurrent dispatches both
@@ -4167,7 +4195,7 @@ fn queue_predecessor(tasks: &[Task], target: &str) -> Option<String> {
 /// The refusal for a dispatch that would push `target`'s queue past
 /// `QUEUE_CAP`, or `None` to proceed. Pure over the ids already queued, for
 /// the same reason `dispatch_precheck` is pure: testable without a live
-/// `Shared`, and free to run before the budget is taken and before any task
+/// `Shared`, and free to run before a slot is taken and before any task
 /// is recorded, since refusing here costs nothing, same as any other
 /// refused dispatch.
 fn queue_cap_refusal(queued_ids: &[String]) -> Option<String> {
@@ -4845,6 +4873,11 @@ enum ReassignError {
     AmbiguousChange,
     SameTarget,
     SameReviewer,
+    /// `target` would revive an abandoned task while `MAX_IN_FLIGHT` tasks
+    /// are already queued or running; carries that count. Retargeting a task
+    /// that is still open moves a slot it already holds, so only a revival
+    /// is refused.
+    CapacityFull(usize),
     /// The named reviewer is also the target: the same self-certification
     /// `choose_reviewer` already refuses at dispatch time.
     ReviewerIsTarget,
@@ -4885,6 +4918,9 @@ fn reassign_pending(
         _ => return Err(ReassignError::AmbiguousChange),
     };
 
+    // Read before the mutable borrow below, and used only to decide whether
+    // reviving an abandoned task would add a task past `MAX_IN_FLIGHT`.
+    let in_flight = in_flight_count(tasks);
     let t = tasks
         .iter_mut()
         .find(|t| t.id == id)
@@ -4905,6 +4941,9 @@ fn reassign_pending(
         }
         if !live.iter().any(|s| s == target) {
             return Err(ReassignError::NotLive(target.to_string()));
+        }
+        if t.status == STATUS_ABANDONED && in_flight >= MAX_IN_FLIGHT {
+            return Err(ReassignError::CapacityFull(in_flight));
         }
         append_note(
             t,
@@ -5722,11 +5761,11 @@ impl BrainHandler {
     fn list_sessions(&self) -> String {
         let me = self.author();
         let lines = self.shared.roster_lines();
-        let budget = self.shared.dispatch_budget();
+        let capacity = self.shared.dispatch_capacity();
         let mut out = format!(
-            "# Live sessions\n\nDispatch budget (app-wide, since last human reset or Resume): \
-             {}/{} used, {} remaining. Only the human can use Reset dispatch budget in the conductor bar.\n",
-            budget.used, budget.limit, budget.remaining
+            "# Live sessions\n\nDispatch capacity (this project): {} of {} tasks queued or running, \
+             {} free. A slot frees by itself when a task finishes or is cancelled.\n",
+            capacity.in_flight, capacity.limit, capacity.free
         );
         if lines.is_empty() {
             out.push_str("\nNo live sessions.");
@@ -5888,6 +5927,9 @@ impl BrainHandler {
             Err(ReassignError::Oversized(reason)) => format!("Refused: {reason}"),
             Err(ReassignError::HeadlessRetarget) => "Refused: cancel the headless task and dispatch a new one to retarget it.".to_string(),
             Err(ReassignError::NotFound) => format!("No task '{}'.", p.task_id),
+            Err(ReassignError::CapacityFull(in_flight)) => {
+                format!("Refused: {}", in_flight_refusal(in_flight))
+            }
             Err(ReassignError::NotOpenForRetarget) => "Refused: target only applies to a pending, overdue, abandoned, or queued task. Use reviewer for an in_review or rework task."
                 .to_string(),
             Err(ReassignError::NotOpenForReview) => "Refused: reviewer only applies to an in_review or rework task. Use target for a pending or overdue task."
@@ -6547,7 +6589,6 @@ pub fn start(
         pane_contact: Mutex::new(HashMap::new()),
         halted: Mutex::new(false),
         tasks: Mutex::new(brain.tasks),
-        dispatches: Mutex::new(0),
         delivery: RwLock::new(()),
         pane_delivery: Mutex::new(HashMap::new()),
         requests: Mutex::new(RequestStore::default()),
@@ -6593,9 +6634,9 @@ pub fn start(
 mod tests {
     use super::{
         abandon_headless_on_load, append_denial_note, apply_headless_exit, dispatch_mode_precheck,
-        dispatch_prompt_raw, effective_headless_budget, pane_mode, DispatchBudget, Usage,
-        BRAIN_INSTRUCTIONS, HEADLESS_BUDGET_CEILING_USD, HEADLESS_BUDGET_DEFAULT_USD,
-        HEADLESS_MAX_MS, MAX_DISPATCHES,
+        dispatch_prompt_raw, effective_headless_budget, in_flight_count, is_in_flight, pane_mode,
+        DispatchCapacity, Usage, BRAIN_INSTRUCTIONS, HEADLESS_BUDGET_CEILING_USD,
+        HEADLESS_BUDGET_DEFAULT_USD, HEADLESS_MAX_MS, MAX_IN_FLIGHT,
     };
     use super::{
         abandon_lost, age, answer_pending, append_queued, append_record, ask_pending,
@@ -7670,7 +7711,6 @@ mod tests {
             pane_contact: Mutex::new(HashMap::new()),
             halted: Mutex::new(false),
             tasks: Mutex::new(Vec::new()),
-            dispatches: Mutex::new(0),
             delivery: RwLock::new(()),
             pane_delivery: Mutex::new(HashMap::new()),
             requests: Mutex::new(super::RequestStore::default()),
@@ -7722,7 +7762,7 @@ mod tests {
                     .dispatch_task("sess-1", "sess-2", &(brief.clone() + "x"), "none")
                     .unwrap_err();
                 assert!(error.contains("1 bytes too long"), "{error}");
-                assert_eq!(*shared.dispatches.lock().unwrap(), 0);
+                assert_eq!(shared.dispatch_capacity().in_flight, 0);
                 assert!(shared.tasks_from("sess-1").is_empty());
                 assert!(pane.bytes.lock().unwrap().is_empty());
 
@@ -7736,9 +7776,47 @@ mod tests {
                 let got = pane.bytes.lock().unwrap();
                 assert!(got.starts_with(wire.as_bytes()));
                 assert!(got[wire.len()..].is_empty() || &got[wire.len()..] == b"\r");
-                assert_eq!(*shared.dispatches.lock().unwrap(), 1);
+                assert_eq!(shared.dispatch_capacity().in_flight, 1);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn production_dispatch_is_refused_at_the_in_flight_cap_and_types_nothing() {
+        // Through `dispatch_task` itself, not `enqueue_within_cap`: the live
+        // target is what lets the call get past the liveness precheck and
+        // the dead-pane sweep to the cap. The open tasks all sit on the one
+        // live pane so that sweep leaves them alone; none is `queued`, so
+        // the per-pane queue cap is not what refuses.
+        use crate::tests::RecordingPane;
+        let (shared, _dir) = shared_for_test();
+        let pane = RecordingPane::new(&shared.engine, "sess-2", "claude");
+        shared.mutate_and_journal(|tasks| {
+            let records: Vec<_> = (0..MAX_IN_FLIGHT)
+                .map(|i| task_at(&format!("open-{i}"), "pending", i as u64))
+                .collect();
+            tasks.extend(records.clone());
+            ((), records)
+        });
+
+        let refusal = shared
+            .dispatch_task("sess-1", "sess-2", "one more", "none")
+            .unwrap_err();
+        assert!(refusal.contains("capacity is full"), "{refusal}");
+        assert_eq!(shared.tasks_from("sess-1").len(), MAX_IN_FLIGHT);
+        assert!(pane.bytes.lock().unwrap().is_empty());
+
+        // Cancelling one open task is enough for the next dispatch.
+        shared.cancel_tasks(&["open-0".to_string()], "no longer needed");
+        let outcome = shared
+            .dispatch_task("sess-1", "sess-2", "one more", "none")
+            .unwrap();
+        assert!(
+            !outcome.delivered,
+            "the pane is still occupied, so it queues"
+        );
+        assert_eq!(shared.dispatch_capacity().in_flight, MAX_IN_FLIGHT);
     }
 
     #[cfg(target_os = "linux")]
@@ -7833,8 +7911,8 @@ mod tests {
     fn a_refused_dispatch_charges_nothing_and_records_nothing() {
         // The property the whole gate rests on, and the one a reviewer caught
         // as untested: refusal happens before *any* mutation. Move
-        // `dispatch_precheck` below `take_dispatch_budget` or `add_task` and
-        // this fails, while every pure test above stays green.
+        // `dispatch_precheck` below `enqueue_within_cap` and this fails,
+        // while every pure test above stays green.
         let (shared, _dir) = shared_for_test();
 
         let err = shared
@@ -7847,176 +7925,328 @@ mod tests {
             "a refused dispatch left a task the conductor can never collect"
         );
         assert_eq!(
-            *shared.dispatches.lock().unwrap(),
+            shared.dispatch_capacity().in_flight,
             0,
-            "a refused dispatch charged the budget"
+            "a refused dispatch took a slot"
         );
     }
 
-    #[test]
-    fn dispatch_budget_exhaustion_refuses_without_a_record_and_human_reset_allows_admission() {
-        let (shared, dir) = shared_for_test();
-        assert_eq!(shared.dispatch_budget(), DispatchBudget::new(0));
-        for i in 0..MAX_DISPATCHES {
-            // Distinct targets avoid exercising the separate per-pane queue cap.
-            let target = format!("sess-budget-{i}");
-            shared
-                .enqueue_within_cap(&target, |_| {
-                    let mut task = task_at(&format!("budget-{i}"), "pending", i as u64);
-                    task.target = target.clone();
+    /// Fill the app to `MAX_IN_FLIGHT` with one pending task per distinct
+    /// target, so the separate per-pane queue cap is never what refuses.
+    /// Written straight into the list: admission itself is what the tests
+    /// using this are about to exercise.
+    fn fill_in_flight(shared: &Shared) {
+        shared.mutate_and_journal(|tasks| {
+            let records: Vec<_> = (0..MAX_IN_FLIGHT)
+                .map(|i| {
+                    let mut task = task_at(&format!("open-{i}"), "pending", i as u64);
+                    task.target = format!("sess-open-{i}");
                     task
                 })
-                .unwrap();
+                .collect();
+            tasks.extend(records.clone());
+            ((), records)
+        });
+    }
+
+    fn set_status(shared: &Shared, id: &str, status: &str) {
+        shared.mutate_and_journal(|tasks| {
+            let t = tasks.iter_mut().find(|t| t.id == id).unwrap();
+            t.status = status.to_string();
+            ((), vec![t.clone()])
+        });
+    }
+
+    #[test]
+    fn in_flight_counts_queued_and_running_work_and_nothing_else() {
+        for status in [
+            "pending",
+            "overdue",
+            "rework",
+            STATUS_BLOCKED,
+            STATUS_QUEUED,
+        ] {
+            assert!(is_in_flight(status), "{status} holds a slot");
         }
+        // `in_review` is open but holds no slot; see `is_in_flight`.
+        for status in ["in_review", "done", "cancelled", "error", STATUS_ABANDONED] {
+            assert!(!is_in_flight(status), "{status} must not hold a slot");
+        }
+        // Every status that holds a slot is one `abandon_lost` settles when
+        // its pane dies. If a new open status is added and counted here
+        // without that, a dead pane could hold a slot forever.
+        for status in [
+            "pending",
+            "overdue",
+            "rework",
+            STATUS_BLOCKED,
+            STATUS_QUEUED,
+        ] {
+            let mut tasks = vec![task_at("t1", status, 0)];
+            abandon_lost(&mut tasks, &[], 1);
+            assert_eq!(in_flight_count(&tasks), 0, "{status} outlived its pane");
+        }
+    }
+
+    #[test]
+    fn in_flight_slots_are_settled_by_an_app_restart() {
+        // The other half of "nothing to reset": no counted status survives
+        // the load-time recovery, so a restart never starts with slots held
+        // by a previous run's panes.
+        let mut tasks: Vec<_> = [
+            "pending",
+            "overdue",
+            "rework",
+            STATUS_BLOCKED,
+            STATUS_QUEUED,
+        ]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, status)| {
+            let pane = task_at(&format!("p{i}"), status, i as u64);
+            let mut headless = task_at(&format!("h{i}"), status, i as u64);
+            headless.mode = "headless".into();
+            [pane, headless]
+        })
+        .collect();
+        assert_eq!(in_flight_count(&tasks), 10);
+        super::recover_pane_tasks_on_load(&mut tasks, 1);
+        abandon_headless_on_load(&mut tasks);
+        assert_eq!(in_flight_count(&tasks), 0);
+    }
+
+    #[test]
+    fn dispatch_is_refused_at_the_in_flight_cap_and_admitted_again_once_a_task_finishes() {
+        let (shared, dir) = shared_for_test();
+        assert_eq!(shared.dispatch_capacity(), DispatchCapacity::of(&[]));
+        fill_in_flight(&shared);
         assert_eq!(
-            shared.dispatch_budget(),
-            DispatchBudget::new(MAX_DISPATCHES)
+            serde_json::to_value(shared.dispatch_capacity()).unwrap(),
+            serde_json::json!({"in_flight": 40, "limit": 40, "free": 0})
         );
         let before = std::fs::read(dir.path().join("brain.jsonl")).unwrap();
+
         let refusal = shared
             .enqueue_within_cap("extra-target", |_| {
                 panic!("a refusal must not build a task")
             })
             .unwrap_err();
-        assert!(refusal.contains(&MAX_DISPATCHES.to_string()), "{refusal}");
-        assert!(refusal.contains("human"), "{refusal}");
-        assert!(refusal.contains("Reset dispatch budget"), "{refusal}");
-        assert_eq!(shared.tasks_snapshot().len(), MAX_DISPATCHES as usize);
-        assert_eq!(shared.dispatch_budget().remaining, 0);
-        assert_eq!(
-            std::fs::read(dir.path().join("brain.jsonl")).unwrap(),
-            before
+        assert!(
+            refusal.contains("40 tasks are queued or running and the limit is 40. A slot"),
+            "{refusal}"
         );
-
-        assert_eq!(shared.reset_dispatch_budget(), DispatchBudget::new(0));
-        assert_eq!(
-            std::fs::read(dir.path().join("brain.jsonl")).unwrap(),
-            before
-        );
-        shared
-            .enqueue_within_cap("after-reset", |_| task_at("renewed", "pending", 100))
-            .unwrap();
-        assert_eq!(shared.dispatch_budget(), DispatchBudget::new(1));
-        assert_eq!(shared.tasks_snapshot().len(), MAX_DISPATCHES as usize + 1);
-    }
-
-    #[test]
-    fn dispatch_budget_reset_preserves_tasks_journal_and_both_halt_states() {
-        for halted in [false, true] {
-            let (shared, dir) = shared_for_test();
-            *shared.halted.lock().unwrap() = halted;
-            shared.mutate_and_journal(|tasks| {
-                let records: Vec<_> = ["pending", STATUS_QUEUED, "blocked", "in_review", "done"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, status)| task_at(&format!("t{i}"), status, i as u64))
-                    .collect();
-                *tasks = records.clone();
-                ((), records)
-            });
-            assert!(shared.take_dispatch_budget());
-            let tasks_before = serde_json::to_value(shared.tasks_snapshot()).unwrap();
-            let journal_before = std::fs::read(dir.path().join("brain.jsonl")).unwrap();
-
-            assert_eq!(shared.reset_dispatch_budget(), DispatchBudget::new(0));
-
-            assert_eq!(shared.is_halted(), halted);
-            assert_eq!(
-                serde_json::to_value(shared.tasks_snapshot()).unwrap(),
-                tasks_before
-            );
-            assert_eq!(
-                std::fs::read(dir.path().join("brain.jsonl")).unwrap(),
-                journal_before
-            );
+        assert!(refusal.contains("frees by itself"), "{refusal}");
+        for tool in ["wait_for_tasks", "answer_question", "cancel_task"] {
+            assert!(refusal.contains(tool), "{tool} missing: {refusal}");
         }
-    }
-
-    #[test]
-    fn dispatch_budget_reset_uses_no_task_delivery_or_halt_lock() {
-        let (shared, _dir) = shared_for_test();
-        assert!(shared.take_dispatch_budget());
-        let tasks = shared.tasks.lock().unwrap();
-        let delivery = shared.delivery.write().unwrap();
-        let halted = shared.halted.lock().unwrap();
-        let (tx, rx) = mpsc::channel();
-        let reset = thread::spawn({
-            let shared = shared.clone();
-            move || tx.send(shared.reset_dispatch_budget()).unwrap()
-        });
-        let result = rx.recv_timeout(Duration::from_secs(2));
-        // Release locks before asserting so a regression cannot strand the worker.
-        drop(halted);
-        drop(delivery);
-        drop(tasks);
-        reset.join().unwrap();
-        assert_eq!(result.unwrap(), DispatchBudget::new(0));
-    }
-
-    #[test]
-    fn dispatch_budget_reset_emits_after_releasing_counter_lock() {
-        let (mut shared, _dir) = shared_for_test();
-        let target = Arc::new(Mutex::new(None::<std::sync::Weak<Shared>>));
-        let (tx, rx) = mpsc::channel();
-        Arc::get_mut(&mut shared).unwrap().app = Notifier(Some(Box::new({
-            let target = target.clone();
-            move |event| {
-                let shared = target.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
-                assert!(
-                    shared.dispatches.try_lock().is_ok(),
-                    "notification retained counter lock"
-                );
-                tx.send(event.to_string()).unwrap();
-            }
-        })));
-        *target.lock().unwrap() = Some(Arc::downgrade(&shared));
-        shared.reset_dispatch_budget();
-        assert_eq!(rx.try_recv().unwrap(), "conductor-changed");
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn dispatch_budget_concurrent_admissions_cannot_overrun_the_allowance() {
-        let (shared, _dir) = shared_for_test();
-        *shared.dispatches.lock().unwrap() = MAX_DISPATCHES - 1;
-        let barrier = Arc::new(std::sync::Barrier::new(3));
-        let workers: Vec<_> = (0..2)
-            .map(|i| {
-                let shared = shared.clone();
-                let barrier = barrier.clone();
-                thread::spawn(move || {
-                    barrier.wait();
-                    shared.enqueue_within_cap(&format!("target-{i}"), |_| {
-                        task_at(&format!("race-{i}"), "pending", i)
-                    })
-                })
-            })
-            .collect();
-        barrier.wait();
-        let outcomes: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
-        assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
-        assert_eq!(shared.tasks_snapshot().len(), 1);
+        assert!(!refusal.contains("  "), "a run of spaces: {refusal:?}");
+        assert!(
+            !refusal.to_lowercase().contains("reset"),
+            "nothing here is a human's to reset: {refusal}"
+        );
+        assert_eq!(shared.tasks.lock().unwrap().len(), MAX_IN_FLIGHT);
         assert_eq!(
-            shared.dispatch_budget(),
-            DispatchBudget::new(MAX_DISPATCHES)
+            std::fs::read(dir.path().join("brain.jsonl")).unwrap(),
+            before,
+            "a refusal journalled something"
+        );
+
+        // One task finishing is the whole renewal: no reset, no Resume.
+        set_status(&shared, "open-0", "done");
+        assert_eq!(shared.dispatch_capacity().free, 1);
+        shared
+            .enqueue_within_cap("extra-target", |_| task_at("admitted", "pending", 100))
+            .unwrap();
+        assert_eq!(shared.dispatch_capacity().free, 0);
+        assert!(shared
+            .enqueue_within_cap("one-more", |_| panic!("the cap is full again"))
+            .is_err());
+    }
+
+    #[test]
+    fn more_than_the_cap_can_be_dispatched_over_a_run_as_long_as_tasks_finish() {
+        // The complaint the lifetime allowance earned: the 41st dispatch of
+        // an app run was refused however little was still open.
+        let (shared, _dir) = shared_for_test();
+        for i in 0..MAX_IN_FLIGHT * 3 {
+            let id = format!("serial-{i}");
+            shared
+                .enqueue_within_cap("sess-2", |_| task_at(&id, "pending", i as u64))
+                .unwrap_or_else(|refusal| panic!("dispatch {i} refused: {refusal}"));
+            set_status(&shared, &id, "done");
+        }
+        assert_eq!(shared.tasks.lock().unwrap().len(), MAX_IN_FLIGHT * 3);
+        assert_eq!(shared.dispatch_capacity().in_flight, 0);
+    }
+
+    #[test]
+    fn submitted_work_awaiting_review_holds_no_in_flight_slot() {
+        let (shared, _dir) = shared_for_test();
+        fill_in_flight(&shared);
+        set_status(&shared, "open-0", "in_review");
+        assert_eq!(shared.dispatch_capacity().free, 1);
+        shared
+            .enqueue_within_cap("extra-target", |_| task_at("admitted", "pending", 100))
+            .unwrap();
+
+        // A rejection is not an admission, so it is never refused, and it
+        // can leave more than the limit open. `free` must not underflow, and
+        // new dispatch stays refused until the count falls back under.
+        set_status(&shared, "open-0", "rework");
+        assert_eq!(
+            shared.dispatch_capacity(),
+            DispatchCapacity {
+                in_flight: MAX_IN_FLIGHT + 1,
+                limit: MAX_IN_FLIGHT,
+                free: 0
+            }
+        );
+        let refusal = shared
+            .enqueue_within_cap("one-more", |_| panic!("over the cap"))
+            .unwrap_err();
+        assert!(
+            refusal.contains("41 tasks are queued or running"),
+            "the refusal reports the real count: {refusal}"
         );
     }
 
     #[test]
-    fn dispatch_budget_roster_reports_allowance_even_without_sessions() {
+    fn stop_frees_in_flight_slots_by_cancelling_and_resume_needs_no_renewal() {
         let (shared, _dir) = shared_for_test();
-        assert!(shared.take_dispatch_budget());
+        fill_in_flight(&shared);
+        assert_eq!(shared.dispatch_capacity().free, 0);
+
+        shared.set_halted(true);
+        assert_eq!(
+            shared.dispatch_capacity().in_flight,
+            0,
+            "Stop cancels pending work, which is what frees its slots"
+        );
+        shared.set_halted(false);
+        assert_eq!(shared.dispatch_capacity().free, MAX_IN_FLIGHT);
+    }
+
+    #[test]
+    fn stop_leaves_a_running_pane_task_holding_its_slot() {
+        // Stop does not cancel work a pane already holds past `pending`
+        // (it cannot unsend it), so those slots stay taken across
+        // Stop and Resume: Resume renews nothing by itself any more.
+        let (shared, _dir) = shared_for_test();
+        fill_in_flight(&shared);
+        set_status(&shared, "open-0", "overdue");
+        set_status(&shared, "open-1", STATUS_BLOCKED);
+        shared.set_halted(true);
+        shared.set_halted(false);
+        assert_eq!(shared.dispatch_capacity().in_flight, 2);
+    }
+
+    #[test]
+    fn concurrent_admissions_cannot_overrun_the_in_flight_cap() {
+        // One slot free, two dispatches. The first is parked at the seam
+        // inside `enqueue_within_cap`, which is after it took the `tasks`
+        // lock and before it counted or pushed. The second is started only
+        // then, so it has every chance to read the count while the first
+        // has not yet pushed. If the cap were ever checked outside that
+        // lock hold, the second would see a free slot here and both would
+        // be admitted once the first is released.
+        let (shared, _dir) = shared_for_test();
+        fill_in_flight(&shared);
+        set_status(&shared, "open-0", "done");
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let first_hit = std::sync::atomic::AtomicBool::new(true);
+        shared.set_test_seam(move |label| {
+            if label == "enqueue_within_cap"
+                && first_hit.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = arrived_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        });
+
+        let first = thread::spawn({
+            let shared = shared.clone();
+            move || shared.enqueue_within_cap("target-0", |_| task_at("race-0", "pending", 0))
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first dispatch never reached the seam");
+
+        let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+        let second = thread::spawn({
+            let shared = shared.clone();
+            move || {
+                let outcome =
+                    shared.enqueue_within_cap("target-1", |_| task_at("race-1", "pending", 1));
+                let _ = second_done_tx.send(());
+                outcome
+            }
+        });
+        assert!(
+            second_done_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "the second dispatch was decided while the first still held the tasks lock"
+        );
+
+        release_tx.send(()).unwrap();
+        let outcomes = [first.join().unwrap(), second.join().unwrap()];
+        assert!(outcomes[0].is_ok(), "the first took the last slot");
+        assert!(outcomes[1].is_err(), "the second found it taken");
+        assert_eq!(shared.dispatch_capacity().in_flight, MAX_IN_FLIGHT);
+    }
+
+    #[test]
+    fn reviving_an_abandoned_task_is_refused_at_the_in_flight_cap_but_retargeting_is_not() {
+        let live = vec!["sess-2".to_string(), "sess-9".to_string()];
+        let mut tasks: Vec<_> = (0..MAX_IN_FLIGHT)
+            .map(|i| task_at(&format!("open-{i}"), "pending", i as u64))
+            .collect();
+        tasks.push(task_at("lost", STATUS_ABANDONED, 0));
+
+        let refused =
+            reassign_pending(&mut tasks, "lost", "sess-1", Some("sess-9"), None, &live, 5);
+        assert!(matches!(refused, Err(ReassignError::CapacityFull(n)) if n == MAX_IN_FLIGHT));
+        assert_eq!(tasks.last().unwrap().status, STATUS_ABANDONED);
+        assert_eq!(tasks.last().unwrap().target, "sess-2");
+
+        // An open task already holds its slot: moving it adds nothing.
+        let moved = reassign_pending(
+            &mut tasks,
+            "open-0",
+            "sess-1",
+            Some("sess-9"),
+            None,
+            &live,
+            5,
+        )
+        .unwrap();
+        assert_eq!(moved.target, "sess-9");
+        assert_eq!(in_flight_count(&tasks), MAX_IN_FLIGHT);
+
+        // With a slot free, the same revival goes through.
+        tasks[1].status = "done".into();
+        let revived =
+            reassign_pending(&mut tasks, "lost", "sess-1", Some("sess-9"), None, &live, 5).unwrap();
+        assert_eq!(revived.status, "pending");
+        assert_eq!(in_flight_count(&tasks), MAX_IN_FLIGHT);
+    }
+
+    #[test]
+    fn the_roster_reports_capacity_even_without_sessions() {
+        let (shared, _dir) = shared_for_test();
         let handler = BrainHandler::new(shared.clone());
         let roster = handler.list_sessions();
-        assert!(roster.contains("1/40 used, 39 remaining"), "{roster}");
-        assert!(roster.contains("app-wide"), "{roster}");
-        assert!(roster.contains("Only the human"), "{roster}");
-        assert!(roster.contains("No live sessions."), "{roster}");
-        assert_eq!(shared.dispatch_budget(), DispatchBudget::new(1));
-        assert_eq!(
-            serde_json::to_value(shared.dispatch_budget()).unwrap(),
-            serde_json::json!({"used": 1, "limit": 40, "remaining": 39})
+        assert!(
+            roster.contains("0 of 40 tasks queued or running, 40 free"),
+            "{roster}"
         );
+        assert!(roster.contains("this project"), "{roster}");
+        assert!(roster.contains("frees by itself"), "{roster}");
+        assert!(!roster.to_lowercase().contains("reset"), "{roster}");
+        assert!(roster.contains("No live sessions."), "{roster}");
     }
 
     #[test]
@@ -9500,7 +9730,7 @@ mod tests {
 
     #[test]
     fn a_pane_cannot_interrogate_the_conductor_in_a_loop() {
-        // The MAX_DISPATCHES precedent: a hard ceiling, because the conductor's
+        // The MAX_IN_FLIGHT precedent: a hard ceiling, because the conductor's
         // context is the scarce resource in a long session.
         let mut tasks = vec![task_at("t1", "pending", 0)];
         for i in 0..MAX_QUESTIONS_PER_TASK {
@@ -12551,9 +12781,9 @@ mod tests {
 
         assert!(refusal.contains("queue is full"), "{refusal}");
         assert_eq!(
-            shared.dispatch_budget(),
-            DispatchBudget::new(0),
-            "queue refusal charged budget"
+            shared.dispatch_capacity().in_flight,
+            QUEUE_CAP,
+            "a queue refusal added a task"
         );
         assert_eq!(
             shared.tasks_snapshot().len(),
