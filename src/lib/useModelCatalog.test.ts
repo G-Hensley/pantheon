@@ -1,15 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
-import { listModels } from "./ipc";
+import { listClaudeModels, listModels } from "./ipc";
 import { useModelCatalog } from "./useModelCatalog";
 
 vi.mock("./ipc", async (importOriginal) => ({
   ...await importOriginal<typeof import("./ipc")>(),
   listModels: vi.fn(async () => []),
+  listClaudeModels: vi.fn(async () => []),
 }));
 
 afterEach(() => {
   vi.mocked(listModels).mockReset();
+  vi.mocked(listClaudeModels).mockReset();
+  vi.mocked(listClaudeModels).mockResolvedValue([]);
 });
 
 describe("useModelCatalog", () => {
@@ -34,5 +37,42 @@ describe("useModelCatalog", () => {
     act(() => result.current.refresh());
     expect(listModels).toHaveBeenCalledTimes(4);
     expect(vi.mocked(listModels).mock.calls.slice(2)).toEqual([["codex"], ["opencode"]]);
+  });
+
+  it("stores claude's aliases with the names they resolve to", async () => {
+    vi.mocked(listModels).mockResolvedValue([]);
+    vi.mocked(listClaudeModels).mockResolvedValue([
+      { alias: "opus", name: "Opus 5.5" },
+      { alias: "fable", name: "Fable 5.2" },
+    ]);
+    const { result } = renderHook(useModelCatalog);
+    await act(async () => {});
+    expect(result.current.catalog.claude).toEqual({
+      models: ["opus", "fable"],
+      labels: { opus: "Opus 5.5", fable: "Fable 5.2" },
+      loading: false,
+    });
+  });
+
+  it("leaves claude out, with no error, when its catalog is empty or fails", async () => {
+    vi.mocked(listModels).mockResolvedValue([]);
+    vi.mocked(listClaudeModels).mockResolvedValue([]);
+    const { result } = renderHook(useModelCatalog);
+    await act(async () => {});
+    expect(result.current.catalog.claude).toBeUndefined();
+
+    // A failed refresh keeps what an earlier one found, and still lets the
+    // next refresh run.
+    vi.mocked(listClaudeModels).mockResolvedValue([{ alias: "opus", name: "Opus 5.5" }]);
+    await act(async () => result.current.refresh());
+    expect(result.current.catalog.claude?.models).toEqual(["opus"]);
+    vi.mocked(listClaudeModels).mockRejectedValue("unreadable");
+    await act(async () => result.current.refresh());
+    expect(result.current.catalog.claude?.models).toEqual(["opus"]);
+    expect(result.current.catalog.claude?.error).toBeUndefined();
+    expect(result.current.loading).toBe(false);
+    vi.mocked(listModels).mockClear();
+    await act(async () => result.current.refresh());
+    expect(listModels).toHaveBeenCalledTimes(2);
   });
 });

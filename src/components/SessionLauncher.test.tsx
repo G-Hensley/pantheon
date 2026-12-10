@@ -2,12 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { SessionLauncher as Launcher } from "./SessionLauncher";
-import { listModels } from "../lib/ipc";
+import { listClaudeModels, listModels } from "../lib/ipc";
 import { useModelCatalog } from "../lib/useModelCatalog";
 
 vi.mock("../lib/ipc", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/ipc")>(),
   listModels: vi.fn(async () => []),
+  listClaudeModels: vi.fn(async () => []),
 }));
 
 function SessionLauncher(props: Omit<ComponentProps<typeof Launcher>, "modelCatalog">) {
@@ -27,6 +28,8 @@ function mockListModelsFor(program: string, result: string[] | string) {
 
 afterEach(() => {
   vi.mocked(listModels).mockReset();
+  vi.mocked(listClaudeModels).mockReset();
+  vi.mocked(listClaudeModels).mockResolvedValue([]);
 });
 
 describe("<SessionLauncher>", () => {
@@ -99,8 +102,84 @@ describe("<SessionLauncher>", () => {
       "Fable",
       "Opus",
       "Sonnet",
+      "Haiku",
       "Custom…",
     ]);
+  });
+
+  it("labels claude's aliases with the versions the catalog resolves them to", async () => {
+    vi.mocked(listClaudeModels).mockResolvedValue([
+      { alias: "opus", name: "Opus 5.5" },
+      { alias: "fable", name: "Fable 5.2" },
+      { alias: "haiku", name: "Haiku 5.5" },
+    ]);
+    const onPick = vi.fn();
+    render(
+      <SessionLauncher onPick={onPick} onClose={() => {}} project={null} />,
+    );
+    const claudeItem = screen.getByText("Claude Code").closest<HTMLElement>(".launcher-item")!;
+    const claudeSelect = claudeItem.querySelector("select") as HTMLSelectElement;
+    await waitFor(() => {
+      expect(Array.from(claudeSelect.options).map((o) => o.textContent)).toEqual([
+        "Opus 5.5",
+        "Fable 5.2",
+        "Haiku 5.5",
+        "Custom…",
+      ]);
+    });
+
+    // The version is display only: the pane is launched with the alias, so
+    // it follows the family to whatever is newest.
+    fireEvent.change(claudeSelect, { target: { value: "haiku" } });
+    fireEvent.click(claudeItem);
+    expect(onPick).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "claude" }),
+      expect.anything(),
+      "haiku",
+    );
+  });
+
+  it("moves a remembered claude alias the catalog omits to Custom with its text kept", async () => {
+    localStorage.setItem("pantheon.model:claude", "sonnet");
+    try {
+      vi.mocked(listClaudeModels).mockResolvedValue([{ alias: "opus", name: "Opus 5.5" }]);
+      const onPick = vi.fn();
+      render(
+        <SessionLauncher onPick={onPick} onClose={() => {}} project={null} />,
+      );
+      const claudeItem = screen.getByText("Claude Code").closest<HTMLElement>(".launcher-item")!;
+      const input = await within(claudeItem).findByRole<HTMLInputElement>("textbox", {
+        name: "Claude Code custom model",
+      });
+      expect(input).toHaveValue("sonnet");
+      fireEvent.click(claudeItem);
+      expect(onPick).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "claude" }),
+        expect.anything(),
+        "sonnet",
+      );
+    } finally {
+      localStorage.removeItem("pantheon.model:claude");
+    }
+  });
+
+  it("keeps claude's built-in aliases when its catalog cannot be read", async () => {
+    vi.mocked(listClaudeModels).mockRejectedValue("no catalog");
+    render(
+      <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
+    );
+    const claudeItem = screen.getByText("Claude Code").closest<HTMLElement>(".launcher-item")!;
+    await waitFor(() => expect(listClaudeModels).toHaveBeenCalled());
+    await act(async () => {});
+    const claudeSelect = claudeItem.querySelector("select") as HTMLSelectElement;
+    expect(Array.from(claudeSelect.options).map((o) => o.textContent)).toEqual([
+      "Fable",
+      "Opus",
+      "Sonnet",
+      "Haiku",
+      "Custom…",
+    ]);
+    expect(within(claudeItem).queryByRole("alert")).toBeNull();
   });
 
   it("keeps the Claude custom input mounted when typed text matches a listed alias", () => {

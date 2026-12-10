@@ -67,6 +67,7 @@ vi.mock("./lib/ipc", async () => {
   return {
     ...actual,
     listModels: vi.fn(async (_program: string): Promise<string[]> => []),
+    listClaudeModels: vi.fn(async () => []),
     listSessionRequests: vi.fn(async () => hooks.list()),
     initializeSessions: vi.fn(async () => hooks.list()),
     approveSessionRequest: vi.fn(async () => {

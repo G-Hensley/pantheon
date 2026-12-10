@@ -14,17 +14,33 @@ type ModelChoice = { value: string; label: string };
 // model id so a select's value can tell the two apart.
 const CUSTOM_MODEL = "__custom__";
 
-// A small, fixed option set for the one CLI with no list command at all.
-// claude's are the aliases `claude --help` documents for --model. codex and
-// opencode have no entry here: their options come from `list_models` instead
-// (codex via `codex debug models`, opencode via `opencode models`).
+// The option set for the one CLI with no list command at all. claude's are
+// model aliases, each of which Claude Code resolves to the newest model of
+// that family, so no version is written here. When the catalog has claude's
+// own list (read from Claude Code's cache, see `list_claude_models`) that
+// list replaces this one and each label gains the version the alias resolves
+// to today. codex and opencode have no entry here: their options come from
+// `list_models` (codex via `codex debug models`, opencode via
+// `opencode models`).
 const STATIC_MODEL_OPTIONS: Record<string, ModelChoice[]> = {
   claude: [
     { value: "fable", label: "Fable" },
     { value: "opus", label: "Opus" },
     { value: "sonnet", label: "Sonnet" },
+    { value: "haiku", label: "Haiku" },
   ],
 };
+
+// A static CLI's options: the catalog's list when it has one, otherwise the
+// built-in set above.
+function staticChoices(
+  typeId: string,
+  catalog: ModelCatalogEntry | undefined,
+): ModelChoice[] | undefined {
+  const builtIn = STATIC_MODEL_OPTIONS[typeId];
+  if (!builtIn || !catalog?.models.length) return builtIn;
+  return catalog.models.map((id) => ({ value: id, label: catalog.labels?.[id] ?? id }));
+}
 
 // Fixed options a dynamic CLI's select carries in addition to its fetched
 // list, always present regardless of whether the fetch has finished or
@@ -70,7 +86,7 @@ function ModelPicker({
   missing: boolean;
   catalog: ModelCatalogEntry | undefined;
 }) {
-  const staticOptions = STATIC_MODEL_OPTIONS[type.id];
+  const staticOptions = staticChoices(type.id, catalog);
   const leadingOptions = DYNAMIC_LEADING_OPTIONS[type.id];
   const fetchedIds = catalog?.models ?? [];
   const flatOptions = staticOptions ?? (leadingOptions && [

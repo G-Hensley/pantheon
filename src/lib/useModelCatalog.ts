@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { listModels } from "./ipc";
+import { listClaudeModels, listModels } from "./ipc";
 
 const CATALOG_PROGRAMS = ["codex", "opencode"];
 
 export type ModelCatalogEntry = {
   models: string[];
+  // Display names for ids whose own text says too little. Only claude fills
+  // this in: its ids are aliases, and the name carries the version.
+  labels?: Record<string, string>;
   loading: boolean;
   error?: string;
 };
@@ -35,7 +38,25 @@ export function useModelCatalog() {
         }));
       }
     });
-    void Promise.all(fetches).then(() => { refreshing.current = false; });
+    // claude's row works without this: a failure only costs the version in
+    // each label, so it is dropped silently instead of shown as an error.
+    const claude = (async () => {
+      try {
+        const found = await listClaudeModels();
+        if (found.length === 0) return;
+        setCatalog((current) => ({
+          ...current,
+          claude: {
+            models: found.map((model) => model.alias),
+            labels: Object.fromEntries(found.map((model) => [model.alias, model.name])),
+            loading: false,
+          },
+        }));
+      } catch {
+        /* keep the built-in aliases */
+      }
+    })();
+    void Promise.all([...fetches, claude]).then(() => { refreshing.current = false; });
   }, []);
 
   useEffect(refresh, [refresh]);
