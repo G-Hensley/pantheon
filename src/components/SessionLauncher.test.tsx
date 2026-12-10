@@ -317,4 +317,25 @@ describe("<SessionLauncher>", () => {
       ["openrouter/free", "opencode/model-free", "model-local"].sort(),
     );
   });
+
+  it("disables Refresh models while a fetch is pending and re-enables it after", async () => {
+    const pending: Array<(ids: string[]) => void> = [];
+    vi.mocked(listModels).mockImplementation(
+      () => new Promise<string[]>((resolve) => { pending.push(resolve); }),
+    );
+    render(
+      <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
+    );
+    const button = screen.getByRole("button", { name: "Refresh models" });
+
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(listModels).toHaveBeenCalledTimes(2);
+
+    await act(async () => pending.splice(0).forEach((resolve) => resolve([])));
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    expect(listModels).toHaveBeenCalledTimes(4);
+    expect(button).toBeDisabled();
+  });
 });
