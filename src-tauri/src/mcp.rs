@@ -11748,6 +11748,78 @@ mod tests {
         assert_eq!(load_brain(project.path()).tasks, tasks);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restored_pane_is_not_reported_busy_with_a_task_from_before_the_restart() {
+        use crate::tests::RecordingPane;
+        let (shared, _) = shared_for_test();
+        let project = tempfile::tempdir().unwrap();
+        // Older than the overdue threshold: the label #108 reported.
+        let task = task_at("old", "overdue", 10);
+        append_record(project.path(), &StoreRecord::Task(Box::new(task))).unwrap();
+        let pane = RecordingPane::new(&shared.engine, "sess-2", "codex");
+        shared.note_session("sess-2", "codex", "");
+        shared.set_dir(project.path().into());
+
+        let roster = shared.roster_lines();
+        let line = roster
+            .iter()
+            .find(|line| line.starts_with("- sess-2 "))
+            .unwrap();
+        assert!(!line.contains("DEAD"), "{line}");
+        assert!(!line.contains("busy"), "{line}");
+        assert!(!line.contains("OVERDUE"), "{line}");
+        assert_eq!(shared.tasks_snapshot()[0].status, STATUS_ABANDONED);
+        assert!(pane.bytes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reused_pane_id_does_not_inherit_a_review_from_an_earlier_process() {
+        use crate::tests::RecordingPane;
+        // The record as a September build wrote it: no `recovery_reason`,
+        // `reviewer_gone` or `notice_delivered`.
+        let record = r#"{"type":"task","value":{"id":"september","from":"sess-1","target":"sess-9","task":"old brief","status":"in_review","result":"submitted","ts_ms":10,"reviewer":"sess-6"}}"#;
+        // `true`: loaded at app start, before the pane's id is handed out.
+        // `false`: the pane is already running when the journal first loads.
+        for journal_first in [true, false] {
+            let (shared, _) = shared_for_test();
+            let project = tempfile::tempdir().unwrap();
+            std::fs::write(
+                project.path().join(super::STORE_FILE),
+                format!("{record}\n"),
+            )
+            .unwrap();
+            shared.initialize_sessions(&["sess-5".into()]);
+            if journal_first {
+                shared.set_dir(project.path().into());
+            }
+            // The allocator an approved `request_session` draws from.
+            let id = shared.reserve_session_id().unwrap();
+            assert_eq!(id, "sess-6");
+            assert_ne!(shared.reserve_session_id().unwrap(), id);
+            let pane = RecordingPane::new(&shared.engine, &id, "codex");
+            shared.note_session(&id, "codex", "");
+            shared.mark_connected(&id);
+            if !journal_first {
+                shared.set_dir(project.path().into());
+            }
+            assert_eq!(shared.tasks_snapshot().len(), 1, "journal must have loaded");
+
+            let roster = shared.roster_lines();
+            let line = roster
+                .iter()
+                .find(|line| line.starts_with("- sess-6 "))
+                .unwrap();
+            assert!(!line.contains("reviewing"), "{journal_first}: {line}");
+            let outcome = shared
+                .dispatch_task("sess-1", &id, "new brief", "none")
+                .unwrap();
+            assert!(!outcome.queued && outcome.delivered, "{journal_first}");
+            assert!(String::from_utf8_lossy(&pane.bytes.lock().unwrap()).contains("new brief"));
+        }
+    }
+
     #[test]
     fn project_round_trip_preserves_work_created_during_this_app_run() {
         let (shared, original) = shared_for_test();
