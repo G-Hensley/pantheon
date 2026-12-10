@@ -195,6 +195,17 @@ fn is_opencode(program: &str) -> bool {
     p.trim_end_matches(".exe").trim_end_matches(".cmd") == "opencode"
 }
 
+/// The id part of an opencode model string: surrounding whitespace removed and
+/// any `#variant` dropped.
+///
+/// opencode v2 reads `provider/model#variant`. What follows the `#` picks a
+/// variant and is not part of the id. The guard's "no model" check and its paid
+/// check both judge this one value, so they cannot come to disagree about
+/// where an id ends.
+fn opencode_model_id(model: &str) -> &str {
+    model.trim().split('#').next().unwrap_or("").trim_end()
+}
+
 /// Whether a model id is a paid OpenRouter model that must be refused for opencode.
 ///
 /// OpenRouter free-tier models have ids ending in `:free`, or exactly
@@ -208,11 +219,11 @@ fn is_opencode(program: &str) -> bool {
 fn is_paid_openrouter_model(model: &str) -> bool {
     // Case-folded so a re-cased id ("OpenRouter/...") cannot slip past the
     // prefix check; OpenRouter resolves ids case-insensitively.
-    let trimmed = model.trim().to_ascii_lowercase();
-    // opencode v2 reads `provider/model#variant`. What follows the `#` picks a
-    // variant and is not part of the id, so it is dropped before judging: a
-    // `:free` there says nothing about what the model costs.
-    let trimmed = trimmed.split('#').next().unwrap_or("").trim_end();
+    //
+    // The variant is dropped before judging (see `opencode_model_id`): a
+    // `:free` after the `#` says nothing about what the model costs.
+    let trimmed = opencode_model_id(model).to_ascii_lowercase();
+    let trimmed = trimmed.as_str();
     if trimmed.is_empty() {
         return false;
     }
@@ -263,8 +274,7 @@ fn is_model_id_char(c: char) -> bool {
 /// model at all: opencode answers `#x` by choosing a model itself.
 fn opencode_model_guard(model: Option<&str>) -> Result<(), String> {
     let model = model.map(str::trim).unwrap_or("");
-    let id = model.split('#').next().unwrap_or("").trim_end();
-    if id.is_empty() {
+    if opencode_model_id(model).is_empty() {
         return Err(
             "Refused: opencode needs an explicit model. Without one it falls back to its \
              config or its last-used model, which the free-model guard cannot check. Enter a \
@@ -3453,6 +3463,59 @@ mod tests {
         // so the endpoint and token never ride in it.
         assert!(!inline.contains("secret123"), "{inline}");
         assert!(pin.get("mcp").is_none(), "{inline}");
+    }
+
+    #[test]
+    fn opencode_keeps_its_model_pin_and_standalone_flag_when_the_session_file_cannot_be_written() {
+        // A directory sitting where the session file belongs makes the write
+        // fail on every platform, without depending on permissions that a
+        // privileged test run would ignore.
+        // The process id keeps two test runs on one machine, which share the
+        // app data directory, from removing each other's blocker.
+        let session = &format!("sess-oc-write-fails-{}", std::process::id());
+        let dir = super::session_config_dir(session);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("opencode.json")).unwrap();
+
+        let (args, env) = agent_mcp_wiring(
+            "opencode",
+            session,
+            "http://127.0.0.1:1/mcp",
+            Some("secret123"),
+            Some("ollama/llama3"),
+        );
+        // The pane loses its MCP wiring, as the other CLIs do on a failed
+        // write, so nothing points opencode at a file that is not there.
+        assert!(env.iter().all(|(k, _)| k != "OPENCODE_CONFIG"), "{env:?}");
+        // It keeps the model the guard judged. Without the pin opencode would
+        // start on its config's model or the one it used last, which the
+        // free-model guard never saw.
+        let inline = env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.clone())
+            .expect("the model pin survives a failed write");
+        let pin: serde_json::Value = serde_json::from_str(&inline).unwrap();
+        assert_eq!(pin["model"], "ollama/llama3");
+        assert_eq!(pin["agents"]["build"]["model"], "ollama/llama3");
+        assert_eq!(pin["agents"]["plan"]["model"], "ollama/llama3");
+        assert_eq!(args, vec!["--standalone".to_string()]);
+        // The token belonged in the file only. It must not fall back into the
+        // environment when the file cannot be written.
+        assert!(env.iter().all(|(_, v)| !v.contains("secret123")), "{env:?}");
+
+        // With no model there is nothing to pin, so nothing is set at all.
+        let (args, env) = agent_mcp_wiring(
+            "opencode",
+            session,
+            "http://127.0.0.1:1/mcp",
+            Some("secret123"),
+            None,
+        );
+        assert_eq!(args, vec!["--standalone".to_string()]);
+        assert!(env.is_empty(), "{env:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
