@@ -51,7 +51,7 @@ function request(overrides: Partial<SessionRequest> = {}): SessionRequest {
   return {
     request_id: "req-1",
     kind: "claude",
-    model: "claude-sonnet-5",
+    model: "sonnet-fixture",
     model_verified: true,
     reason: "need a helper session",
     isolate: false,
@@ -196,9 +196,9 @@ describe("useSessionRequests", () => {
       const { result } = renderHook(() => useSessionRequests());
       let outcome!: ApproveResult;
       await act(async () => {
-        outcome = await result.current.approve("req-1", "claude-opus-5", 24, 80);
+        outcome = await result.current.approve("req-1", "opus-fixture", 24, 80);
       });
-      expect(approveSessionRequest).toHaveBeenCalledWith("req-1", "claude-opus-5", expect.anything(), 24, 80);
+      expect(approveSessionRequest).toHaveBeenCalledWith("req-1", "opus-fixture", expect.anything(), 24, 80);
       expect(outcome).toMatchObject({ ok: true, sessionId: "sess-9" });
     });
 
@@ -232,17 +232,17 @@ describe("useSessionRequests", () => {
       // already settled — not this call's own edit. The caller must install
       // from `request`, never from the edit it passed in.
       vi.mocked(approveSessionRequest).mockResolvedValue(
-        request({ state: "started", session_id: "sess-9", model: "claude-opus-5-already-committed" }),
+        request({ state: "started", session_id: "sess-9", model: "opus-fixture-already-committed" }),
       );
       vi.mocked(listSessionRequests).mockResolvedValue(list());
       const { result } = renderHook(() => useSessionRequests());
       let outcome!: ApproveResult;
       await act(async () => {
-        outcome = await result.current.approve("req-1", "claude-sonnet-5-this-calls-own-edit", 24, 80);
+        outcome = await result.current.approve("req-1", "sonnet-fixture-this-calls-own-edit", 24, 80);
       });
       expect(outcome.ok).toBe(true);
       if (outcome.ok) {
-        expect(outcome.request.model).toBe("claude-opus-5-already-committed");
+        expect(outcome.request.model).toBe("opus-fixture-already-committed");
       }
     });
 

@@ -1,12 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   initProjectRepo,
-  listModels,
   projectIsRepo,
   SESSION_TYPES,
   type SessionType,
 } from "../lib/ipc";
 import { readStored, writeStored } from "../lib/storage";
+import type { useModelCatalog, ModelCatalogEntry } from "../lib/useModelCatalog";
 
 type ModelChoice = { value: string; label: string };
 
@@ -20,9 +20,9 @@ const CUSTOM_MODEL = "__custom__";
 // (codex via `codex debug models`, opencode via `opencode models`).
 const STATIC_MODEL_OPTIONS: Record<string, ModelChoice[]> = {
   claude: [
-    { value: "fable", label: "Fable 5.1" },
-    { value: "opus", label: "Opus 5" },
-    { value: "sonnet", label: "Sonnet 5" },
+    { value: "fable", label: "Fable" },
+    { value: "opus", label: "Opus" },
+    { value: "sonnet", label: "Sonnet" },
   ],
 };
 
@@ -36,7 +36,7 @@ const DYNAMIC_LEADING_OPTIONS: Record<string, ModelChoice[]> = {
   codex: [{ value: "", label: "Config default" }],
 };
 
-// Group opencode's model ids by provider prefix ("openrouter/gpt-4o" ->
+// Group opencode's model ids by provider prefix ("openrouter/free" ->
 // "openrouter") for the select's <optgroup>s. An id with no "/" groups under
 // "other" rather than being dropped.
 function groupByProvider(ids: string[]): Array<[string, string[]]> {
@@ -54,94 +54,51 @@ function groupByProvider(ids: string[]): Array<[string, string[]]> {
   return [...groups.entries()];
 }
 
-// The model row for one CLI: a styled select over its known options, plus a
-// "Custom..." choice that reveals a styled text input for an id not in the
-// list. opencode's and codex's options are fetched once per launcher open;
-// claude's are static and available immediately. codex also carries fixed
-// leading options (see `DYNAMIC_LEADING_OPTIONS`) that show up front, before
-// the fetch resolves and even if it fails.
+// Each CLI picker combines its fixed choices with the app-level catalog.
+// Custom mode stays active while the operator types, even when the text
+// happens to equal one of the listed model ids.
 function ModelPicker({
   type,
   value,
   onChange,
   missing,
+  catalog,
 }: {
   type: SessionType;
   value: string;
   onChange: (v: string) => void;
   missing: boolean;
+  catalog: ModelCatalogEntry | undefined;
 }) {
   const staticOptions = STATIC_MODEL_OPTIONS[type.id];
   const leadingOptions = DYNAMIC_LEADING_OPTIONS[type.id];
-  const isDynamic = staticOptions === undefined;
-
-  const [dynamicOptions, setDynamicOptions] = useState<string[] | null>(null);
-  const [loading, setLoading] = useState(isDynamic);
-  const [loadError, setLoadError] = useState<string | null>(null);
-
-  // Preselect the remembered value if it's one of the known options, else
-  // start in Custom mode with it filled in. For a dynamic CLI with no leading
-  // options (opencode) the options aren't known yet at mount, so this starts
-  // as Custom and the effect below corrects it once the list arrives. A
-  // dynamic CLI with leading options (codex) can already tell at mount
-  // whether the remembered value is one of those.
-  const [customMode, setCustomMode] = useState<boolean>(() => {
-    if (staticOptions) return !staticOptions.some((o) => o.value === value);
-    if (leadingOptions) return !leadingOptions.some((o) => o.value === value);
-    return true;
+  const fetchedIds = catalog?.models ?? [];
+  const flatOptions = staticOptions ?? (leadingOptions && [
+    ...leadingOptions,
+    ...fetchedIds.map((id) => ({ value: id, label: id })),
+  ]);
+  const [customSelected, setCustomSelected] = useState(() => {
+    if (staticOptions) return !staticOptions.some((option) => option.value === value);
+    if (leadingOptions) return !leadingOptions.some((option) => option.value === value);
+    return value !== "" && !fetchedIds.includes(value);
   });
-
+  // Set once the operator picks or types, so a catalog that arrives later
+  // never moves the row out from under them.
+  const touched = useRef(false);
+  // A remembered id the catalog had not listed at mount starts in Custom.
+  // When the list arrives with it, show it selected instead.
   useEffect(() => {
-    if (!isDynamic) return;
-    let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
-    listModels(type.program)
-      .then((models) => {
-        if (cancelled) return;
-        setDynamicOptions(models);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setLoadError(
-          typeof e === "string"
-            ? e
-            : e instanceof Error
-              ? e.message
-              : "failed to list models",
-        );
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // Fetch once per launcher open (on mount), not on every keystroke.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [type.program]);
-
-  useEffect(() => {
-    if (dynamicOptions && value !== "" && dynamicOptions.includes(value)) {
-      setCustomMode(false);
+    if (!touched.current && value !== "" && fetchedIds.includes(value)) {
+      setCustomSelected(false);
     }
-    // Only re-check once the list itself changes, not on every value edit.
+    // Re-check only when the list itself changes, not on every edit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dynamicOptions]);
-
-  // Ids fetched so far for a dynamic CLI, or none yet. codex's fixed leading
-  // options are shown regardless of this, so its select never depends on the
-  // fetch having resolved.
-  const fetchedIds = dynamicOptions ?? [];
-
-  // Whether the select renders at all. Static options and leading options are
-  // both known synchronously, so claude and codex always show a select.
-  // opencode has neither, so it stays hidden (Custom mode fills in instead)
-  // until its fetch resolves.
-  const showSelect =
-    staticOptions !== undefined ||
-    leadingOptions !== undefined ||
-    dynamicOptions !== null;
+  }, [catalog?.models]);
+  const knownValue = flatOptions?.some((o) => o.value === value) ?? fetchedIds.includes(value);
+  const customMode = customSelected || !knownValue;
+  const topModel = fetchedIds[0];
+  const selectedModel = value.trim();
+  const showTopModel = type.id === "codex" && topModel && selectedModel && selectedModel !== topModel;
 
   return (
     // The row's whole label area is a <button onClick={pick}>, so without
@@ -149,61 +106,59 @@ function ModelPicker({
     // custom input would bubble up and launch the session before the
     // operator finished choosing a model.
     <span className="ll-model-field" onClick={(e) => e.stopPropagation()}>
-      {showSelect && (
-        <select
-          className="ll-model-select"
-          value={customMode ? CUSTOM_MODEL : value}
-          onChange={(e) => {
-            const v = e.target.value;
-            if (v === CUSTOM_MODEL) {
-              setCustomMode(true);
-            } else {
-              setCustomMode(false);
-              onChange(v);
-            }
-          }}
-        >
-          {staticOptions
-            ? staticOptions.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))
-            : leadingOptions
-              ? // codex: no "/" in its slugs, so a flat list rather than
-                // opencode's provider optgroups.
-                [...leadingOptions, ...fetchedIds.map((id) => ({ value: id, label: id }))].map(
-                  (o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ),
-                )
-              : groupByProvider(fetchedIds).map(([provider, ids]) => (
-                  <optgroup key={provider} label={provider}>
-                    {ids.map((id) => (
-                      <option key={id} value={id}>
-                        {id}
-                      </option>
-                    ))}
-                  </optgroup>
+      <select
+        className="ll-model-select"
+        aria-label={`${type.label} model`}
+        aria-describedby={showTopModel ? "launcher-codex-top-model" : undefined}
+        value={customMode ? CUSTOM_MODEL : value}
+        onChange={(e) => {
+          const v = e.target.value;
+          touched.current = true;
+          setCustomSelected(v === CUSTOM_MODEL);
+          if (v !== CUSTOM_MODEL) onChange(v);
+        }}
+      >
+        {flatOptions
+          ? flatOptions.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))
+          : groupByProvider(fetchedIds).map(([provider, ids]) => (
+              <optgroup key={provider} label={provider}>
+                {ids.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
                 ))}
-          <option value={CUSTOM_MODEL}>Custom…</option>
-        </select>
+              </optgroup>
+            ))}
+        <option value={CUSTOM_MODEL}>Custom…</option>
+      </select>
+      {showTopModel && (
+        <span className="ll-model-note" id="launcher-codex-top-model">
+          Top catalog model: {topModel}
+        </span>
       )}
-      {isDynamic && loading && (
-        <span className="ll-model-loading">loading…</span>
+      {catalog?.loading && (
+        <span className="ll-model-note">Loading models…</span>
       )}
-      {isDynamic && loadError && (
+      {catalog?.error && (
         <span className="launcher-repo-error" role="alert">
-          {loadError}
+          {catalog.error}
         </span>
       )}
       {customMode && (
         <input
           type="text"
+          aria-label={`${type.label} custom model`}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            // Typing keeps Custom open even once the text is a listed id.
+            touched.current = true;
+            setCustomSelected(true);
+            onChange(e.target.value);
+          }}
           className="ll-model-input"
           placeholder={type.modelRequired ? "model required" : undefined}
         />
@@ -224,10 +179,12 @@ export function SessionLauncher({
   onPick,
   onClose,
   project,
+  modelCatalog,
 }: {
   onPick: (t: SessionType, isolate: boolean, model?: string) => void;
   onClose: () => void;
   project: string | null;
+  modelCatalog: ReturnType<typeof useModelCatalog>;
 }) {
   // Isolation is the default — new sessions get their own worktree unless you
   // turn it off, and that choice is remembered.
@@ -320,7 +277,17 @@ export function SessionLauncher({
   return (
     <div className="launcher-backdrop" onClick={onClose}>
       <div className="launcher" onClick={(e) => e.stopPropagation()}>
-        <div className="launcher-title">New session</div>
+        <div className="launcher-header">
+          <div className="launcher-title">New session</div>
+          <button
+            type="button"
+            className="ghost"
+            onClick={modelCatalog.refresh}
+            disabled={modelCatalog.loading}
+          >
+            Refresh models
+          </button>
+        </div>
         <div className="launcher-list">
           {SESSION_TYPES.map((t, i) => (
             <button
@@ -335,6 +302,7 @@ export function SessionLauncher({
                 {t.modelFlag && (
                   <ModelPicker
                     type={t}
+                    catalog={modelCatalog.catalog[t.program]}
                     value={models.get(t.id) || ""}
                     onChange={(v) => {
                       const newModels = new Map(models);

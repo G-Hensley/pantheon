@@ -39,7 +39,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 const REQUEST = {
   request_id: "req-1",
   kind: "claude",
-  model: "claude-sonnet-5",
+  model: "sonnet-fixture",
   model_verified: true,
   reason: "need a helper session",
   isolate: false,
@@ -66,6 +66,7 @@ vi.mock("./lib/ipc", async () => {
   const actual = await vi.importActual<typeof import("./lib/ipc")>("./lib/ipc");
   return {
     ...actual,
+    listModels: vi.fn(async (_program: string): Promise<string[]> => []),
     listSessionRequests: vi.fn(async () => hooks.list()),
     initializeSessions: vi.fn(async () => hooks.list()),
     approveSessionRequest: vi.fn(async () => {
@@ -108,6 +109,42 @@ vi.mock("./components/TerminalPane", () => ({
 }));
 
 import App from "./App";
+import { listModels } from "./lib/ipc";
+
+describe("App launcher catalogs", () => {
+  it("fetches on startup, reuses results across opens, and refreshes each catalog independently", async () => {
+    hooks.list = () => LIST;
+    vi.mocked(listModels).mockImplementation(async (program) =>
+      program === "codex" ? ["model-first"] : ["openrouter/free"],
+    );
+    try {
+      await act(async () => { render(<App />); });
+      expect(screen.queryByRole("combobox", { name: "Codex model" })).toBeNull();
+      expect(vi.mocked(listModels).mock.calls).toEqual([["codex"], ["opencode"]]);
+
+      const openLauncher = () => fireEvent.click(screen.getAllByRole("button", { name: /New session/ })[0]);
+      openLauncher();
+      expect(screen.getByRole("option", { name: "model-first" })).toBeInTheDocument();
+      expect(screen.getByRole("option", { name: "openrouter/free" })).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: "Escape" });
+      openLauncher();
+      expect(screen.getByRole("option", { name: "model-first" })).toBeInTheDocument();
+      expect(listModels).toHaveBeenCalledTimes(2);
+
+      vi.mocked(listModels).mockImplementation(async (program) => {
+        if (program === "codex") throw new Error("Codex unavailable");
+        return ["local/model-refresh"];
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+      expect(await screen.findByRole("option", { name: "local/model-refresh" })).toBeInTheDocument();
+      expect(screen.getByText("Codex unavailable")).toBeInTheDocument();
+      expect(screen.getByRole("option", { name: "model-first" })).toBeInTheDocument();
+      expect(vi.mocked(listModels).mock.calls).toEqual([["codex"], ["opencode"], ["codex"], ["opencode"]]);
+    } finally {
+      vi.mocked(listModels).mockReset();
+    }
+  });
+});
 
 describe("App pane-event ownership", () => {
   beforeEach(() => {

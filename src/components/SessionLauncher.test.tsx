@@ -1,35 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
-import { SessionLauncher } from "./SessionLauncher";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { SessionLauncher as Launcher } from "./SessionLauncher";
 import { listModels } from "../lib/ipc";
+import { useModelCatalog } from "../lib/useModelCatalog";
 
-// vi.mock's factory is hoisted above any top-level `let`, so the reference it
-// closes over has to be created with vi.hoisted instead, or assigning into it
-// below throws a TDZ error at import time.
-const hoisted = vi.hoisted(() => ({
-  actualListModels: undefined as unknown as typeof listModels,
+vi.mock("../lib/ipc", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/ipc")>(),
+  listModels: vi.fn(async () => []),
 }));
 
-vi.mock("../lib/ipc", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../lib/ipc")>();
-  hoisted.actualListModels = actual.listModels;
-  return {
-    ...actual,
-    listModels: vi.fn(actual.listModels),
-  };
-});
+function SessionLauncher(props: Omit<ComponentProps<typeof Launcher>, "modelCatalog">) {
+  const modelCatalog = useModelCatalog();
+  return <Launcher {...props} modelCatalog={modelCatalog} />;
+}
 
-// codex and opencode are both dynamic CLIs, so every render of the launcher
-// calls listModels for both of them. mockResolvedValueOnce/mockRejectedValueOnce
-// queue against whichever call happens *next*, with no regard for its
-// argument, and codex's row always mounts (and so calls listModels) before
-// opencode's, so a plain "once" set up for one program can be consumed by
-// the other's call instead. Routing by argument avoids that, and resetting
-// between tests keeps one test's queued behaviour from leaking into the next
-// (there is no global clearMocks/restoreMocks in vitest.config.ts).
+// Route by program so the test also controls the concurrent request.
 function mockListModelsFor(program: string, result: string[] | string) {
   vi.mocked(listModels).mockImplementation((p) => {
-    if (p !== program) return hoisted.actualListModels(p);
+    if (p !== program) return Promise.resolve([]);
     return typeof result === "string"
       ? Promise.reject(result)
       : Promise.resolve(result);
@@ -38,7 +27,6 @@ function mockListModelsFor(program: string, result: string[] | string) {
 
 afterEach(() => {
   vi.mocked(listModels).mockReset();
-  vi.mocked(listModels).mockImplementation(hoisted.actualListModels);
 });
 
 describe("<SessionLauncher>", () => {
@@ -108,11 +96,50 @@ describe("<SessionLauncher>", () => {
     const claudeItem = screen.getByText("Claude Code").closest(".launcher-item")!;
     const claudeSelect = claudeItem.querySelector("select") as HTMLSelectElement;
     expect(Array.from(claudeSelect.options).map((o) => o.textContent)).toEqual([
-      "Fable 5.1",
-      "Opus 5",
-      "Sonnet 5",
+      "Fable",
+      "Opus",
+      "Sonnet",
       "Custom…",
     ]);
+  });
+
+  it("keeps the Claude custom input mounted when typed text matches a listed alias", () => {
+    render(
+      <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
+    );
+    const claudeItem = screen.getByText("Claude Code").closest<HTMLElement>(".launcher-item")!;
+    const input = within(claudeItem).getByRole<HTMLInputElement>("textbox", {
+      name: "Claude Code custom model",
+    });
+
+    fireEvent.change(input, { target: { value: "opus" } });
+
+    expect(within(claudeItem).getByRole("textbox", {
+      name: "Claude Code custom model",
+    })).toBeInTheDocument();
+    expect(input).toHaveValue("opus");
+  });
+
+  it("keeps the opencode custom input when a later fetch lists the typed id", async () => {
+    let resolveOpencode: (ids: string[]) => void = () => {};
+    vi.mocked(listModels).mockImplementation((p) =>
+      p === "opencode"
+        ? new Promise<string[]>((resolve) => { resolveOpencode = resolve; })
+        : Promise.resolve([]),
+    );
+    render(
+      <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
+    );
+    const item = screen
+      .getByText("opencode", { selector: ".ll-label" })
+      .closest<HTMLElement>(".launcher-item")!;
+    const input = within(item).getByRole<HTMLInputElement>("textbox");
+    fireEvent.change(input, { target: { value: "openrouter/free" } });
+
+    await act(async () => resolveOpencode(["openrouter/free"]));
+
+    expect(within(item).getByRole("option", { name: "openrouter/free" })).toBeInTheDocument();
+    expect(within(item).getByRole("textbox")).toHaveValue("openrouter/free");
   });
 
   it("shows Config default and Custom for codex before its model fetch resolves", () => {
@@ -135,7 +162,7 @@ describe("<SessionLauncher>", () => {
   });
 
   it("populates the codex select from the mocked list_models result", async () => {
-    mockListModelsFor("codex", ["gpt-6-astra", "gpt-5.6-sol"]);
+    mockListModelsFor("codex", ["model-first", "model-next"]);
     render(
       <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
     );
@@ -148,11 +175,11 @@ describe("<SessionLauncher>", () => {
     expect(codexCalls).toHaveLength(1);
 
     const select = codexItem.querySelector("select") as HTMLSelectElement;
-    await within(codexItem).findByText("gpt-6-astra", { selector: "option" });
+    await within(codexItem).findByRole("option", { name: "model-first" });
     expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
       "Config default",
-      "gpt-6-astra",
-      "gpt-5.6-sol",
+      "model-first",
+      "model-next",
       "Custom…",
     ]);
     // Codex slugs have no "/", so they render as plain options, not grouped
@@ -160,8 +187,29 @@ describe("<SessionLauncher>", () => {
     expect(select.querySelector("optgroup")).toBeNull();
   });
 
+  it("keeps a remembered Codex selection and shows the top catalog model", async () => {
+    const [first, remembered] = ["model-first", "model-remembered"];
+    localStorage.setItem("pantheon.model:codex", remembered);
+    mockListModelsFor("codex", [first, remembered]);
+    const onPick = vi.fn();
+    render(
+      <SessionLauncher onPick={onPick} onClose={() => {}} project={null} />,
+    );
+
+    const row = screen.getByText("Codex").closest(".launcher-item") as HTMLElement;
+    await within(row).findByRole("option", { name: first });
+    const select = within(row).getByRole<HTMLSelectElement>("combobox");
+    await waitFor(() => expect(select).toHaveValue(remembered));
+    expect(within(row).getByText(`Top catalog model: ${first}`)).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Codex"));
+    expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ id: "codex" }), true, remembered);
+  });
+
   it("still shows Config default and Custom for codex when the model fetch fails", async () => {
-    mockListModelsFor("codex", "codex debug models failed");
+    vi.mocked(listModels).mockImplementation(async (program) => {
+      if (program === "codex") throw "codex debug models failed";
+      return ["openrouter/free"];
+    });
     render(
       <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
     );
@@ -180,6 +228,9 @@ describe("<SessionLauncher>", () => {
       "Config default",
       "Custom…",
     ]);
+    expect(screen.getByRole("option", { name: "openrouter/free" })).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: select.options[1].value } });
+    expect(within(codexItem).getByRole("textbox")).toBeInTheDocument();
   });
 
   it("clicking or editing the model controls does not launch the row", () => {
@@ -204,7 +255,7 @@ describe("<SessionLauncher>", () => {
 
     const input = codexItem.querySelector("input") as HTMLInputElement;
     fireEvent.click(input);
-    fireEvent.change(input, { target: { value: "gpt-4o-custom" } });
+    fireEvent.change(input, { target: { value: "model-custom" } });
     expect(onPick).not.toHaveBeenCalled();
 
     // An explicit click on the rest of the row still launches, with the
@@ -213,7 +264,7 @@ describe("<SessionLauncher>", () => {
     expect(onPick).toHaveBeenCalledWith(
       expect.objectContaining({ id: "codex" }),
       expect.anything(),
-      "gpt-4o-custom",
+      "model-custom",
     );
   });
 
@@ -232,15 +283,15 @@ describe("<SessionLauncher>", () => {
 
     const input = codexItem.querySelector("input") as HTMLInputElement;
     expect(input).toBeTruthy();
-    fireEvent.change(input, { target: { value: "gpt-5.6-sol" } });
-    expect(input).toHaveValue("gpt-5.6-sol");
+    fireEvent.change(input, { target: { value: "model-local" } });
+    expect(input).toHaveValue("model-local");
   });
 
   it("populates the opencode select from the mocked list_models result", async () => {
     mockListModelsFor("opencode", [
       "openrouter/free",
-      "opencode/gpt-oss-120b-free",
-      "llama-3.1-8b",
+      "opencode/model-free",
+      "model-local",
     ]);
     render(
       <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
@@ -248,11 +299,12 @@ describe("<SessionLauncher>", () => {
     const item = screen
       .getByText("opencode", { selector: ".ll-label" })
       .closest(".launcher-item") as HTMLElement;
-    expect(item.querySelector("select")).toBeNull();
+    const select = within(item).getByRole<HTMLSelectElement>("combobox");
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual(["Custom…"]);
     expect(listModels).toHaveBeenCalledWith("opencode");
 
-    const select = await within(item).findByRole("combobox");
-    const groups = Array.from((select as HTMLSelectElement).children).filter(
+    await within(item).findByRole("option", { name: "openrouter/free" });
+    const groups = Array.from(select.children).filter(
       (el): el is HTMLOptGroupElement => el.tagName === "OPTGROUP",
     );
     expect(groups.map((g) => g.label).sort()).toEqual(
@@ -262,7 +314,7 @@ describe("<SessionLauncher>", () => {
       Array.from(g.children).map((o) => (o as HTMLOptionElement).value),
     );
     expect(allIds.sort()).toEqual(
-      ["openrouter/free", "opencode/gpt-oss-120b-free", "llama-3.1-8b"].sort(),
+      ["openrouter/free", "opencode/model-free", "model-local"].sort(),
     );
   });
 });

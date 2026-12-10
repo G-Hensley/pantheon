@@ -435,6 +435,14 @@ fn run_with_timeout(
     Ok((status, out, err))
 }
 
+#[tauri::command(rename = "list_models")]
+async fn list_launcher_models(program: String) -> Result<Vec<String>, String> {
+    // Process startup, output collection and timeout polling are blocking.
+    tauri::async_runtime::spawn_blocking(move || list_models(program))
+        .await
+        .map_err(|e| format!("failed to run model listing: {e}"))?
+}
+
 /// List the models a CLI offers, for the launcher's model picker.
 ///
 /// opencode and codex both have a list command; every other program returns
@@ -444,7 +452,6 @@ fn run_with_timeout(
 /// to the listable slugs. The child is given `LIST_MODELS_TIMEOUT` to finish
 /// and is killed if it overruns, so a hung child cannot hang the launcher
 /// with it.
-#[tauri::command]
 fn list_models(program: String) -> Result<Vec<String>, String> {
     if is_codex(&program) {
         let mut cmd = Command::new(&program);
@@ -2425,7 +2432,7 @@ pub fn run() {
             set_project,
             project_is_repo,
             init_project_repo,
-            list_models,
+            list_launcher_models,
             human_dispatch,
             list_session_requests,
             initialize_sessions,

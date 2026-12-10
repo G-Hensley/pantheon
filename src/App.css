@@ -488,8 +488,15 @@ button.ghost.on {
   overflow: hidden;
 }
 
-.launcher-title {
+.launcher-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 12px 14px 8px;
+}
+
+.launcher-title {
   font-size: 12px;
   color: var(--dim);
   text-transform: uppercase;
@@ -554,7 +561,7 @@ button.ghost.on {
   border-color: var(--acc);
 }
 
-.ll-model-loading {
+.ll-model-note {
   display: block;
   margin-top: 4px;
   color: var(--dim);
