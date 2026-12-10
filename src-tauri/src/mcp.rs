@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::response::IntoResponse;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::tower::StreamableHttpService;
 use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
@@ -6433,8 +6433,8 @@ impl ServerHandler for BrainHandler {
     // capability and our own name/version have to be restated here: otherwise
     // no tools are advertised, and the server introduces itself to agents as
     // "rmcp" (the default is resolved inside that crate, not ours).
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("pantheon", env!("CARGO_PKG_VERSION")))
             .with_instructions(BRAIN_INSTRUCTIONS)
     }
@@ -10882,6 +10882,161 @@ mod tests {
         shared.drain_pane("sess-2");
 
         assert_eq!(shared.tasks_snapshot()[0].status, STATUS_QUEUED);
+    }
+
+    /// One HTTP/1.1 POST to a session endpoint, returning everything read
+    /// until the stream closes, `until` appears, or ten seconds pass.
+    /// `headers` are sent as given; `Host` defaults to the loopback address
+    /// an agent's config carries unless a header overrides it.
+    fn post_to_session_endpoint(
+        port: u16,
+        headers: &[(&str, &str)],
+        body: &str,
+        until: &str,
+    ) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut head = String::new();
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
+            head.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+        }
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\n{head}\
+             Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).expect("write");
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 4096];
+        // Generous on purpose: a passing request returns in milliseconds, so
+        // the deadline only costs time when something is already wrong.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => seen.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+            if String::from_utf8_lossy(&seen).contains(until) {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&seen).into_owned()
+    }
+
+    /// Stops a test's session endpoint when the test ends, pass or panic.
+    struct StopOnDrop(Option<super::SessionServer>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            if let Some(server) = self.0.take() {
+                server.shutdown();
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_endpoint_serves_an_mcp_client_over_real_http_and_only_with_its_token() {
+        // The one test that drives a session endpoint the way an agent CLI
+        // does: a TCP connection, HTTP POSTs, a bearer token, an MCP session
+        // id. Every other test here calls the handler directly, so nothing
+        // else would notice an rmcp upgrade that changed what the transport
+        // accepts (its Host check, its session and protocol-version
+        // handling, how it serves and calls tools) or a slip in the bearer
+        // middleware's wiring.
+        let (shared, _dir) = shared_for_test();
+        let guard = StopOnDrop(Some(
+            super::start_session_server(shared, "sess-http".to_string()).expect("server"),
+        ));
+        let server = guard.0.as_ref().unwrap();
+        let port = server.port;
+        let bearer = format!("Bearer {}", server.token);
+        let end_of_headers = "\r\n\r\n";
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}"#;
+
+        let ok = post_to_session_endpoint(
+            port,
+            &[("Authorization", &bearer)],
+            initialize,
+            "serverInfo",
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(ok.contains(r#""protocolVersion":"2025-11-25""#), "{ok}");
+        assert!(ok.contains("serverInfo"), "{ok}");
+        let mcp_session = ok
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("initialize returns an Mcp-Session-Id");
+        let in_session = [
+            ("Authorization", bearer.as_str()),
+            ("Mcp-Session-Id", mcp_session.as_str()),
+            ("MCP-Protocol-Version", "2025-11-25"),
+        ];
+
+        let initialized = post_to_session_endpoint(
+            port,
+            &in_session,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            end_of_headers,
+        );
+        assert!(initialized.starts_with("HTTP/1.1 202"), "{initialized}");
+        let tools = post_to_session_endpoint(
+            port,
+            &in_session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "get_shared_context",
+        );
+        assert!(tools.starts_with("HTTP/1.1 200"), "{tools}");
+        assert!(tools.contains("get_shared_context"), "{tools}");
+        let called = post_to_session_endpoint(
+            port,
+            &in_session,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_shared_context","arguments":{}}}"#,
+            "No shared context yet",
+        );
+        assert!(called.starts_with("HTTP/1.1 200"), "{called}");
+        assert!(called.contains("No shared context yet"), "{called}");
+
+        // The token is necessary: wrong or absent, nothing reaches rmcp.
+        let wrong = post_to_session_endpoint(
+            port,
+            &[("Authorization", "Bearer not-the-token")],
+            initialize,
+            end_of_headers,
+        );
+        assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+        let missing = post_to_session_endpoint(port, &[], initialize, end_of_headers);
+        assert!(missing.starts_with("HTTP/1.1 401"), "{missing}");
+        // And not sufficient: a request that names another host is the shape
+        // of a DNS-rebinding page, and rmcp's default Host allowlist turns it
+        // away even with the right token.
+        let foreign_host = post_to_session_endpoint(
+            port,
+            &[("Authorization", &bearer), ("Host", "evil.example")],
+            initialize,
+            end_of_headers,
+        );
+        assert!(foreign_host.starts_with("HTTP/1.1 403"), "{foreign_host}");
     }
 
     #[test]
