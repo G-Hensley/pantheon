@@ -359,16 +359,20 @@ exchange is kept on the task, so an answer given once is not asked again.
   cancel plus a fresh dispatch to retarget. The quiet window is a delay, not a
   worktree lock: a pane thinking silently can still be active.
 
-- **Antigravity (`agy`) panes are new and only partly observed.** The wiring,
-  the bridge and the installer are covered by tests, including the bridge
-  against a real session endpoint. Not yet observed: a live agy pane calling
-  Pantheon's tools, a dispatched brief landing in agy's input, and agy showing
-  the connect-time instructions to its model. Only the Linux snap build of agy
-  has been examined. An isolated agy session is refused under the snap (see
-  [How agents connect](#how-agents-connect)), agents cannot request an agy
-  pane, and headless dispatch does not support agy. As with Codex, the pane's
-  token sits in the agent's environment, so a command the agent runs can read
-  it.
+- **An Antigravity (`agy`) pane stops to ask before each Pantheon tool call.**
+  agy shows its own confirmation prompt for every MCP call, and Pantheon does
+  not answer it. A dispatched task therefore waits in the pane until someone
+  approves the `complete_task` call, and the conductor sees only a task with
+  no activity. Observed once on agy 1.5.24 (Linux snap), 2026-12-11: the pane
+  opened on the chosen model, called `list_sessions`, received a dispatched
+  brief in its input and started on it unprompted, and its `complete_task`
+  reached the conductor nine minutes later, the whole delay spent at that
+  prompt. Not yet observed: agy showing the connect-time instructions to its
+  model, and any agy build other than the snap. An isolated agy session is
+  refused under the snap (see [How agents connect](#how-agents-connect)),
+  agents cannot request an agy pane, and headless dispatch does not support
+  agy. As with Codex, the pane's token sits in the agent's environment, so a
+  command the agent runs can read it.
 - **Isolated work has no merge path.** A session's branch (`pantheon/<id>-<uid>`)
   survives when it has commits, but the UI never shows the branch name or a
   diff.
