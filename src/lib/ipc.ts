@@ -32,10 +32,11 @@ export type SessionType = {
 const IS_WINDOWS =
   typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 
-// The launchable session types. The three agent CLIs are wired to the shared
-// brain automatically at launch (see agent_mcp_wiring in the backend); Shell is
-// a plain terminal with no MCP wiring. Only the shell differs by platform: the
-// agent CLIs carry the same command name everywhere.
+// The launchable session types. The agent CLIs are wired to the shared brain
+// automatically at launch (see agent_mcp_wiring in the backend); Shell is a
+// plain terminal with no MCP wiring. agy is the one CLI whose wiring also
+// needs a one-time setup by the owner (scripts/agy/install.py). Only the shell
+// differs by platform: the agent CLIs carry the same command name everywhere.
 export const SESSION_TYPES: SessionType[] = [
   IS_WINDOWS
     ? { id: "shell", label: "Shell", program: "powershell.exe", args: ["-NoLogo"], color: "#7dcfff" }
@@ -43,6 +44,7 @@ export const SESSION_TYPES: SessionType[] = [
   { id: "claude", label: "Claude Code", program: "claude", args: [], color: "#e0af68", modelFlag: "--model" },
   { id: "codex", label: "Codex", program: "codex", args: [], color: "#bb9af7", modelFlag: "-m" },
   { id: "opencode", label: "opencode", program: "opencode", args: [], color: "#9ece6a", modelFlag: "-m", modelRequired: true },
+  { id: "agy", label: "Antigravity", program: "agy", args: [], color: "#7aa2f7", modelFlag: "--model" },
 ];
 
 // The git worktree an isolated session runs in. Reported by the backend once the

@@ -11041,6 +11041,90 @@ mod tests {
         assert!(foreign_host.starts_with("HTTP/1.1 403"), "{foreign_host}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_agy_bridge_reaches_a_real_session_endpoint_and_is_that_session() {
+        // agy cannot be pointed at a pane's endpoint directly, so it reaches
+        // it through scripts/agy/pantheon_mcp_bridge.py. The bridge's own
+        // tests run it against a stand-in; this one runs it against the real
+        // transport, the way the test above does for a direct client, so a
+        // change in what rmcp requires of a client (session id, protocol
+        // version header, how answers are streamed) fails here and not in a
+        // pane.
+        use crate::agy::tests::BridgeProcess;
+
+        let (shared, _dir) = shared_for_test();
+        let guard = StopOnDrop(Some(
+            super::start_session_server(shared.clone(), "sess-agy".to_string()).expect("server"),
+        ));
+        let server = guard.0.as_ref().unwrap();
+        let url = format!("http://127.0.0.1:{}/mcp", server.port);
+        let (_, env) = crate::agy::wiring(&url, Some(&server.token));
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut bridge = BridgeProcess::start(&env);
+
+        // agy's client opens with `server/discover`. The bridge turns that
+        // away itself, so the pane is not counted as connected by a call that
+        // starts no session, and the client goes on to `initialize`.
+        bridge.send(r#"{"jsonrpc":"2.0","id":0,"method":"server/discover"}"#);
+        let discovery = bridge.recv();
+        assert_eq!(discovery["id"], 0, "{discovery}");
+        assert_eq!(discovery["error"]["code"], -32601, "{discovery}");
+        assert!(!shared.is_connected("sess-agy"));
+
+        bridge.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"agy","version":"0"}}}"#);
+        let hello = bridge.recv();
+        assert_eq!(hello["id"], 1, "{hello}");
+        assert_eq!(hello["result"]["protocolVersion"], "2025-11-25", "{hello}");
+        assert!(hello["result"]["serverInfo"].is_object(), "{hello}");
+        // The connect-time briefing every agent CLI is given reaches agy too.
+        assert!(
+            hello["result"]["instructions"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{hello}"
+        );
+
+        bridge.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        bridge.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let tools = bridge.recv();
+        assert_eq!(tools["id"], 2, "{tools}");
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .expect("a tool list")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(names.contains(&"get_shared_context"), "{names:?}");
+        assert!(names.contains(&"list_sessions"), "{names:?}");
+
+        bridge.send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_shared_context","arguments":{}}}"#);
+        let called = bridge.recv();
+        assert_eq!(called["id"], 3, "{called}");
+        assert!(
+            called.to_string().contains("No shared context yet"),
+            "{called}"
+        );
+        // The endpoint heard from this session, which is what marks the pane
+        // connected and lets queued work be delivered to it.
+        assert!(shared.is_connected("sess-agy"));
+        assert!(bridge.finish().is_empty());
+
+        // Another pane's token does not open this pane's endpoint.
+        let mut stranger = BridgeProcess::start(&[
+            (crate::agy::URL_ENV, &url),
+            (crate::agy::TOKEN_ENV, "not-the-token"),
+        ]);
+        stranger.send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let refused = stranger.recv();
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("HTTP 401")),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn mark_connected_is_what_actually_drains_a_pane() {
         // The other half of the note_session fix: delivery is not gone,

@@ -316,7 +316,7 @@ describe("<SessionLauncher>", () => {
   it("still shows Config default and Custom for codex when the model fetch fails", async () => {
     vi.mocked(listModels).mockImplementation(async (program) => {
       if (program === "codex") throw "codex debug models failed";
-      return ["openrouter/free"];
+      return program === "opencode" ? ["openrouter/free"] : [];
     });
     render(
       <SessionLauncher onPick={vi.fn()} onClose={() => {}} project={null} />,
@@ -426,6 +426,39 @@ describe("<SessionLauncher>", () => {
     );
   });
 
+  it("offers agy its own default, then the models agy lists, and launches on the chosen one", async () => {
+    mockListModelsFor("agy", ["gemini-4-neon-high", "claude-opus-5-5-low"]);
+    const onPick = vi.fn();
+    render(
+      <SessionLauncher onPick={onPick} onClose={() => {}} project={null} />,
+    );
+    const item = screen.getByText("Antigravity").closest(".launcher-item") as HTMLElement;
+    const select = within(item).getByRole<HTMLSelectElement>("combobox");
+    // Present before the fetch resolves, and preselected: agy runs without a
+    // model, on whichever one its own settings name.
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+      "agy default",
+      "Custom…",
+    ]);
+    expect(select.value).toBe("");
+    expect(listModels).toHaveBeenCalledWith("agy");
+
+    await within(item).findByRole("option", { name: "gemini-4-neon-high" });
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual([
+      "agy default",
+      "gemini-4-neon-high",
+      "claude-opus-5-5-low",
+      "Custom…",
+    ]);
+    fireEvent.change(select, { target: { value: "claude-opus-5-5-low" } });
+    fireEvent.click(screen.getByText("Antigravity"));
+    expect(onPick).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "agy", program: "agy", modelFlag: "--model" }),
+      expect.anything(),
+      "claude-opus-5-5-low",
+    );
+  });
+
   it("disables Refresh models while a fetch is pending and re-enables it after", async () => {
     const pending: Array<(ids: string[]) => void> = [];
     vi.mocked(listModels).mockImplementation(
@@ -438,12 +471,12 @@ describe("<SessionLauncher>", () => {
 
     expect(button).toBeDisabled();
     fireEvent.click(button);
-    expect(listModels).toHaveBeenCalledTimes(2);
+    expect(listModels).toHaveBeenCalledTimes(3);
 
     await act(async () => pending.splice(0).forEach((resolve) => resolve([])));
     expect(button).toBeEnabled();
     fireEvent.click(button);
-    expect(listModels).toHaveBeenCalledTimes(4);
+    expect(listModels).toHaveBeenCalledTimes(6);
     expect(button).toBeDisabled();
   });
 });

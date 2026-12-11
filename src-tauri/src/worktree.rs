@@ -102,7 +102,7 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Where worktrees are kept — outside any repo, and outside the install dir.
-fn base_dir() -> PathBuf {
+pub(crate) fn base_dir() -> PathBuf {
     crate::app_data_dir().join("worktrees")
 }
 
