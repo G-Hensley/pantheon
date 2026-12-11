@@ -24,19 +24,19 @@ describe("useModelCatalog", () => {
       () => new Promise<string[]>((resolve) => { pending.push(resolve); }),
     );
     const { result } = renderHook(useModelCatalog);
-    expect(listModels).toHaveBeenCalledTimes(2);
+    expect(listModels).toHaveBeenCalledTimes(3);
     expect(result.current.loading).toBe(true);
 
     act(() => result.current.refresh());
-    expect(listModels).toHaveBeenCalledTimes(2);
+    expect(listModels).toHaveBeenCalledTimes(3);
 
     await act(async () => pending.splice(0).forEach((resolve) => resolve(["model-a"])));
     expect(result.current.loading).toBe(false);
     expect(result.current.catalog.codex?.models).toEqual(["model-a"]);
 
     act(() => result.current.refresh());
-    expect(listModels).toHaveBeenCalledTimes(4);
-    expect(vi.mocked(listModels).mock.calls.slice(2)).toEqual([["codex"], ["opencode"]]);
+    expect(listModels).toHaveBeenCalledTimes(6);
+    expect(vi.mocked(listModels).mock.calls.slice(3)).toEqual([["codex"], ["opencode"], ["agy"]]);
   });
 
   it("stores claude's aliases with the names they resolve to", async () => {
@@ -108,6 +108,6 @@ describe("useModelCatalog", () => {
     expect(result.current.loading).toBe(false);
     vi.mocked(listModels).mockClear();
     await act(async () => result.current.refresh());
-    expect(listModels).toHaveBeenCalledTimes(2);
+    expect(listModels).toHaveBeenCalledTimes(3);
   });
 });

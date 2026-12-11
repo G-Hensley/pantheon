@@ -115,13 +115,14 @@ import { listModels } from "./lib/ipc";
 describe("App launcher catalogs", () => {
   it("fetches on startup, reuses results across opens, and refreshes each catalog independently", async () => {
     hooks.list = () => LIST;
-    vi.mocked(listModels).mockImplementation(async (program) =>
-      program === "codex" ? ["model-first"] : ["openrouter/free"],
-    );
+    vi.mocked(listModels).mockImplementation(async (program) => {
+      if (program === "codex") return ["model-first"];
+      return program === "opencode" ? ["openrouter/free"] : [];
+    });
     try {
       await act(async () => { render(<App />); });
       expect(screen.queryByRole("combobox", { name: "Codex model" })).toBeNull();
-      expect(vi.mocked(listModels).mock.calls).toEqual([["codex"], ["opencode"]]);
+      expect(vi.mocked(listModels).mock.calls).toEqual([["codex"], ["opencode"], ["agy"]]);
 
       const openLauncher = () => fireEvent.click(screen.getAllByRole("button", { name: /New session/ })[0]);
       openLauncher();
@@ -130,17 +131,20 @@ describe("App launcher catalogs", () => {
       fireEvent.keyDown(window, { key: "Escape" });
       openLauncher();
       expect(screen.getByRole("option", { name: "model-first" })).toBeInTheDocument();
-      expect(listModels).toHaveBeenCalledTimes(2);
+      expect(listModels).toHaveBeenCalledTimes(3);
 
       vi.mocked(listModels).mockImplementation(async (program) => {
         if (program === "codex") throw new Error("Codex unavailable");
-        return ["local/model-refresh"];
+        return program === "opencode" ? ["local/model-refresh"] : [];
       });
       fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
       expect(await screen.findByRole("option", { name: "local/model-refresh" })).toBeInTheDocument();
       expect(screen.getByText("Codex unavailable")).toBeInTheDocument();
       expect(screen.getByRole("option", { name: "model-first" })).toBeInTheDocument();
-      expect(vi.mocked(listModels).mock.calls).toEqual([["codex"], ["opencode"], ["codex"], ["opencode"]]);
+      expect(vi.mocked(listModels).mock.calls).toEqual([
+        ["codex"], ["opencode"], ["agy"],
+        ["codex"], ["opencode"], ["agy"],
+      ]);
     } finally {
       vi.mocked(listModels).mockReset();
     }

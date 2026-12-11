@@ -1,3 +1,4 @@
+mod agy;
 mod fleet;
 // Pantheon — multi-session PTY engine.
 //
@@ -445,11 +446,12 @@ async fn list_launcher_models(program: String) -> Result<Vec<String>, String> {
 
 /// List the models a CLI offers, for the launcher's model picker.
 ///
-/// opencode and codex both have a list command; every other program returns
-/// an empty list so the frontend falls back to its static options plus
-/// Custom. codex has no `models` subcommand, but `codex debug models` prints
-/// its whole catalog as JSON, which `parse_and_filter_codex_models` reduces
-/// to the listable slugs. The child is given `LIST_MODELS_TIMEOUT` to finish
+/// opencode, codex and agy each have a list command; every other program
+/// returns an empty list so the frontend falls back to its static options
+/// plus Custom. codex has no `models` subcommand, but `codex debug models`
+/// prints its whole catalog as JSON, which `parse_and_filter_codex_models`
+/// reduces to the listable slugs. `agy models` prints `id<TAB>label` lines,
+/// read by `agy::parse_models`. The child is given `LIST_MODELS_TIMEOUT` to finish
 /// and is killed if it overruns, so a hung child cannot hang the launcher
 /// with it.
 fn list_models(program: String) -> Result<Vec<String>, String> {
@@ -462,6 +464,17 @@ fn list_models(program: String) -> Result<Vec<String>, String> {
             return Err(format!("'{program} debug models' failed: {}", err.trim()));
         }
         return parse_and_filter_codex_models(&out);
+    }
+
+    if agy::is_agy(&program) {
+        let mut cmd = Command::new(&program);
+        cmd.arg("models");
+        let (status, out, err) = run_with_timeout(cmd, LIST_MODELS_TIMEOUT)
+            .map_err(|e| format!("'{program} models' {e}"))?;
+        if !status.success() {
+            return Err(format!("'{program} models' failed: {}", err.trim()));
+        }
+        return Ok(agy::parse_models(&out));
     }
 
     if !is_opencode(&program) {
@@ -1392,7 +1405,7 @@ fn session_config_dir(session_id: &str) -> PathBuf {
 pub fn is_agent_cli(program: &str) -> bool {
     let p = program.to_ascii_lowercase();
     let p = p.trim_end_matches(".exe").trim_end_matches(".cmd");
-    matches!(p, "claude" | "codex" | "opencode")
+    matches!(p, "claude" | "codex" | "opencode" | "agy")
 }
 
 /// Trim and validate the `human_dispatch` inputs, so the rule is the same
@@ -1547,6 +1560,10 @@ fn agent_mcp_wiring(
             }
             (args, env)
         }
+        // agy has no flag, variable or per-run file for an MCP server, so the
+        // endpoint and token go in the pane's environment and a bridge the
+        // owner installed once reads them there. See `agy.rs`.
+        "agy" => agy::wiring(url, token),
         // OPENCODE_CONFIG is merged over the global config, not swapped for it.
         //
         // opencode v2 runs sessions on a shared background service by default,
@@ -1914,6 +1931,20 @@ async fn spawn_session_inner(
     let project = cwd
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    // agy as a snap cannot read every directory, and where it cannot it starts
+    // somewhere else without saying so. Refused before a worktree exists, so
+    // there is nothing to unwind.
+    if agy::is_agy(&program) {
+        let isolated = isolate.unwrap_or(false);
+        let runs_in = if isolated {
+            worktree::base_dir()
+        } else {
+            project.clone()
+        };
+        if let Some(reason) = agy::snap_refusal(&program, &runs_in, isolated) {
+            return Err(SpawnError::failed(reason));
+        }
+    }
     // Everything created from here until the SessionHandle exists is owned by this
     // guard, so any early return below unwinds it instead of stranding it. That
     // includes the isolation refusal below, which is why it is armed first.
@@ -2141,15 +2172,19 @@ fn release_exited_session(state: &SessionManager, session_id: &str) {
 /// and passes it in for a manual launch. An approved request cannot work that
 /// way: the packet requires the backend to own the launch so the UI never
 /// re-resolves the host after approval, and a caller-supplied program would
-/// turn a bounded request for one of three agent CLIs into arbitrary process
-/// execution. So the three hosts are named here, and
+/// turn a bounded request for one of a few agent CLIs into arbitrary process
+/// execution. So the hosts are named here, and
 /// `requested_host_matches_frontend_definitions` pins this table against the
 /// frontend's so the two cannot drift apart silently.
+///
+/// agy is in this table and not yet in `mcp::REQUESTABLE_KINDS`: an agent
+/// cannot ask for an agy pane until one has been seen working end to end.
 fn requested_host(kind: &str) -> Option<(&'static str, Vec<String>, &'static str)> {
     match kind {
         "claude" => Some(("claude", Vec::new(), "--model")),
         "codex" => Some(("codex", Vec::new(), "-m")),
         "opencode" => Some(("opencode", Vec::new(), "-m")),
+        "agy" => Some(("agy", Vec::new(), "--model")),
         _ => None,
     }
 }
@@ -3510,6 +3545,7 @@ mod tests {
         assert!(is_agent_cli("claude"));
         assert!(is_agent_cli("Codex.cmd"));
         assert!(is_agent_cli("OPENCODE.EXE"));
+        assert!(is_agent_cli("agy"));
         assert!(!is_agent_cli("powershell.exe"));
         assert!(!is_agent_cli("cmd"));
         assert!(!is_agent_cli("bash"));
@@ -3832,6 +3868,57 @@ mod tests {
         );
         assert!(!args.join(" ").contains("bearer_token_env_var"));
         assert!(env.is_empty());
+    }
+
+    #[test]
+    fn an_agy_pane_is_wired_through_its_environment_and_nothing_else() {
+        // agy reads no MCP flag and no per-run file, so the whole of its
+        // wiring is two variables a bridge reads. The token must be in
+        // neither the arguments nor a file: an argument is readable by every
+        // local process, and agy has no file it would read it from.
+        for program in ["agy", "AGY.exe"] {
+            let (args, env) = agent_mcp_wiring(
+                program,
+                "sess-argv-agy",
+                "http://127.0.0.1:1/mcp",
+                Some("secret123"),
+                Some("gemini-4-neon-high"),
+            );
+            assert!(args.is_empty(), "{program}: {args:?}");
+            assert_eq!(
+                env,
+                vec![
+                    (
+                        "PANTHEON_MCP_URL".to_string(),
+                        "http://127.0.0.1:1/mcp".to_string()
+                    ),
+                    (CODEX_TOKEN_ENV.to_string(), "secret123".to_string()),
+                ],
+                "{program}"
+            );
+            let written = std::fs::read_dir(crate::session_config_dir("sess-argv-agy"))
+                .map(|entries| entries.count())
+                .unwrap_or(0);
+            assert_eq!(written, 0, "{program}: nothing is written for an agy pane");
+
+            let spec = crate::headless::LaunchSpec::for_session(
+                std::path::PathBuf::from("/tmp"),
+                program.to_string(),
+                Vec::new(),
+                Some("gemini-4-neon-high"),
+                Some("--model"),
+                args,
+                env,
+                "sess-argv-agy",
+                crate::headless::LaunchEndpoint::Dedicated {
+                    url: "http://127.0.0.1:1/mcp".to_string(),
+                    token: "secret123".to_string(),
+                },
+            );
+            // The whole command line of the pane: the model, and no secret.
+            assert_eq!(spec.args, ["--model", "gemini-4-neon-high"], "{program}");
+            assert!(spec.mcp_args.is_empty(), "{program}");
+        }
     }
 
     #[test]

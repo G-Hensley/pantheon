@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listClaudeModels, listModels } from "./ipc";
 
-const CATALOG_PROGRAMS = ["codex", "opencode"];
+const CATALOG_PROGRAMS = ["codex", "opencode", "agy"];
 
 export type ModelCatalogEntry = {
   models: string[];

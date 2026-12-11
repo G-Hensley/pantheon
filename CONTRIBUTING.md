@@ -56,9 +56,11 @@ cd src-tauri
 cargo test
 ```
 
-This covers the PTY submit-timing logic and the shared-brain prompt
-formatting. Frontend coverage is thin, so a change to `src/` should also be
-exercised manually with `dev.cmd` or `dev.sh` and checked with:
+This covers the PTY submit-timing logic and the shared-brain prompt formatting.
+On Linux and macOS it also runs the two Python scripts under `scripts/agy/`
+against stand-in and real session endpoints, so `python3` must be on the `PATH`;
+they are not tested on Windows. Frontend coverage is thin, so a change to `src/`
+should also be exercised manually with `dev.cmd` or `dev.sh` and checked with:
 
 ```bash
 pnpm build   # runs `tsc` in strict mode, then the Vite build

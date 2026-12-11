@@ -34,8 +34,9 @@ others and collect what comes back.
 
 ## Capabilities
 
-- Runs Claude Code, Codex, opencode, or a plain shell (PowerShell on Windows,
-  bash on Linux) in parallel panes, each on its own pseudo-terminal.
+- Runs Claude Code, Codex, opencode, Antigravity (`agy`), or a plain shell
+  (PowerShell on Windows, bash on Linux) in parallel panes, each on its own
+  pseudo-terminal.
 - Connects agents to a **shared brain**, an in-process MCP server they use to
   record decisions and facts, broadcast, and read what the others have
   decided.
@@ -143,11 +144,48 @@ launch through arguments and environment only:
 | Claude Code | `--mcp-config <per-session file>` (additive; your other MCP servers still load) |
 | Codex | `-c mcp_servers.pantheon.url=…` |
 | opencode | `OPENCODE_CONFIG=<per-session file>` (merged over your global config; a project's own `opencode.json` merges over it in turn) plus `--standalone`, because opencode v2's shared background service does not read a per-process config. The pane's model is pinned through `OPENCODE_CONFIG_CONTENT`, which loads last: v2 has no launch flag for it |
+| Antigravity (`agy`) | Environment only: `PANTHEON_MCP_URL` and `PANTHEON_MCP_TOKEN`, read by a small bridge that agy starts. agy has no launch flag or per-run file for an MCP server, so the bridge needs the one-time setup below |
 | Shell | none |
 
-Pantheon never writes to your global agent config. Because a port is only ever
+Pantheon never writes to your global agent config. agy is the one CLI that
+needs an entry there, and you add it yourself, once. Because a port is only ever
 handed to one session, Pantheon knows which agent is calling from the connection
 alone: the agent never declares a name and cannot claim another's.
+
+### One-time setup for Antigravity (`agy`)
+
+agy reads its MCP servers from one saved file, takes no flag or variable naming
+another, and expands no variables inside it (measured on agy 1.5.24). A pane
+therefore cannot hand agy an endpoint the way it does for the other CLIs. Run
+this once, from a checkout:
+
+```bash
+python3 scripts/agy/install.py
+```
+
+It copies `scripts/agy/pantheon_mcp_bridge.py` into agy's home directory and
+adds one `pantheon` entry to agy's `mcp_config.json` that starts the copy. Every
+other entry in that file is kept, and when the file had anything in it, the file
+as it was is saved beside it the first time it changes. `--uninstall` removes
+both again; `--home DIR` names agy's home when it is not the snap's. Run it
+again after pulling a change to the bridge. Pantheon itself never runs it.
+
+The entry holds a path and nothing else. Each agy pane carries its own endpoint
+and token in its environment, and the bridge forwards agy's calls there, to
+loopback only. agy started anywhere else gets a server with no tools in it, and
+nothing is contacted. Until the installer has run, an agy pane is a working
+terminal with no Pantheon tools.
+
+On Linux agy ships as a strictly confined snap, which can read only the
+non-hidden folders of your home directory. Pantheon keeps isolated worktrees
+under its app data directory, which the snap cannot read, and agy started
+there runs in an empty directory without saying so. An agy session with
+**Isolate** on is therefore refused, with that reason: turn Isolate off for
+agy. A project outside your home directory, or in a hidden folder of it, is
+refused the same way.
+
+Pantheon forgets an MCP session nobody has used for five minutes. agy is never
+told, so the bridge starts a new session for it and repeats the call.
 
 Agents get these tools: `record_decision`, `record_fact`, `broadcast`,
 `get_shared_context`, `search_context`, `list_sessions`, `dispatch` (conductor
@@ -203,7 +241,8 @@ reason; the detail lives in the connect-time instructions instead.
 
 All three agent CLIs surface the connect-time instructions to their model,
 verified by asking a live Claude Code, Codex, and opencode session to quote
-the first sentence back.
+the first sentence back. agy has not been asked yet: a test shows the bridge
+delivering the instructions to it, but not that agy shows them to its model.
 
 The second exists because MCP hands a client its instructions once, at connect
 time, while the conductor is chosen by the user later and can change mid-run.
@@ -308,6 +347,8 @@ exchange is kept on the task, so an answer given once is not asked again.
 | `src-tauri/src/lib.rs` | PTY session engine and Tauri commands |
 | `src-tauri/src/mcp.rs` | The shared brain: MCP server, context store, dispatch |
 | `src-tauri/src/worktree.rs` | Git worktree isolation |
+| `src-tauri/src/agy.rs` | What is particular to agy: its wiring, model list and snap limits |
+| `scripts/agy/` | The agy MCP bridge and its one-time installer (Python, standard library only) |
 | `ui-gallery/` | Standalone design explorations, not part of the build |
 
 ## Known gaps and limitations
@@ -318,6 +359,16 @@ exchange is kept on the task, so an answer given once is not asked again.
   cancel plus a fresh dispatch to retarget. The quiet window is a delay, not a
   worktree lock: a pane thinking silently can still be active.
 
+- **Antigravity (`agy`) panes are new and only partly observed.** The wiring,
+  the bridge and the installer are covered by tests, including the bridge
+  against a real session endpoint. Not yet observed: a live agy pane calling
+  Pantheon's tools, a dispatched brief landing in agy's input, and agy showing
+  the connect-time instructions to its model. Only the Linux snap build of agy
+  has been examined. An isolated agy session is refused under the snap (see
+  [How agents connect](#how-agents-connect)), agents cannot request an agy
+  pane, and headless dispatch does not support agy. As with Codex, the pane's
+  token sits in the agent's environment, so a command the agent runs can read
+  it.
 - **Isolated work has no merge path.** A session's branch (`pantheon/<id>-<uid>`)
   survives when it has commits, but the UI never shows the branch name or a
   diff.
@@ -379,6 +430,7 @@ exchange is kept on the task, so an answer given once is not asked again.
 ```bash
 cd src-tauri
 cargo test        # Rust unit tests: PTY engine, shared brain, worktree isolation
+                  # (off Windows this also runs the agy scripts, so it needs python3)
 cd ..
 pnpm build        # tsc in strict mode, then the Vite production build
 pnpm test         # Vitest frontend tests

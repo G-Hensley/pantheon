@@ -19,9 +19,9 @@ const CUSTOM_MODEL = "__custom__";
 // that family, so no version is written here. When the catalog has claude's
 // own list (read from Claude Code's cache, see `list_claude_models`) that
 // list replaces this one and each label gains the version the alias resolves
-// to today. codex and opencode have no entry here: their options come from
-// `list_models` (codex via `codex debug models`, opencode via
-// `opencode models`).
+// to today. codex, opencode and agy have no entry here: their options come
+// from `list_models` (codex via `codex debug models`, opencode via
+// `opencode models`, agy via `agy models`).
 const STATIC_MODEL_OPTIONS: Record<string, ModelChoice[]> = {
   claude: [
     { value: "fable", label: "Fable" },
@@ -47,9 +47,11 @@ function staticChoices(
 // failed. codex's "Config default" (empty value, no -m flag) reproduces what
 // an empty model already meant before this picker existed: Codex falls back
 // to its own ~/.codex/config.toml, so this option must never depend on the
-// fetch succeeding.
+// fetch succeeding. agy's "agy default" is the same idea: no --model flag,
+// so agy starts on whichever model its own settings name.
 const DYNAMIC_LEADING_OPTIONS: Record<string, ModelChoice[]> = {
   codex: [{ value: "", label: "Config default" }],
+  agy: [{ value: "", label: "agy default" }],
 };
 
 // Group opencode's model ids by provider prefix ("openrouter/free" ->
