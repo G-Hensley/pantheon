@@ -130,6 +130,7 @@ fn review_request_notice(id: &str, target: &str, brief: &str) -> String {
 
 /// What a target's terminal receives when its reviewer sends a task back.
 fn rework_notice(id: &str, reviewer: &str, findings: &str) -> String {
+    let stored_bytes = findings.len();
     let findings = single_line(findings);
     let build = |text: &str| {
         format!(
@@ -147,9 +148,10 @@ fn rework_notice(id: &str, reviewer: &str, findings: &str) -> String {
         |preview| {
             format!(
                 "[pantheon] Task {id} sent back by {reviewer}. Findings truncated \
-             ({} bytes after line normalization). Before editing, call pantheon \
+             ({} of {} normalized bytes; {stored_bytes} stored bytes). Before editing, call pantheon \
              get_task_result with task_id \"{id}\" for the complete findings. \
              Preview: {preview} Then fix and call complete_task with task_id \"{id}\".",
+                preview.strip_suffix("...").unwrap_or(preview).len(),
                 findings.len()
             )
         },
@@ -11848,6 +11850,20 @@ mod tests {
         review_pending(&mut tasks, "sess-3", "abc123", false, &findings, 100).unwrap();
         let notice = rework_notice("abc123", "sess-3", &tasks[0].findings);
         assert!(notice.contains("Findings truncated"));
+        let preview = notice
+            .split("Preview: ")
+            .nth(1)
+            .unwrap()
+            .split(" Then fix")
+            .next()
+            .unwrap();
+        let delivered = preview.strip_suffix("...").unwrap();
+        assert!(notice.contains(&format!(
+            "{} of {} normalized bytes",
+            delivered.len(),
+            single_line(&findings).len()
+        )));
+        assert!(notice.contains(&format!("{} stored bytes", findings.len())));
         assert!(notice.contains("get_task_result with task_id \"abc123\""));
         assert!(!notice.contains(['\r', '\n']));
         assert!(
