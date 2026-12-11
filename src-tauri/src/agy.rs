@@ -13,6 +13,12 @@
 //!   non-hidden folders of the user's home directory. Started anywhere else it
 //!   does not fail: it runs in an empty directory instead, so the launch is
 //!   refused here rather than left to look as if it had worked.
+//!
+//! A third was measured afterwards (issue #153): agy asks before every call to
+//! an MCP tool that no allow rule covers, and a dispatched task waits at that
+//! prompt. Its `--settings` flag is for one session by `agy --help`, and in four
+//! measured runs it left agy's settings and MCP config files unchanged, so
+//! each pane is started with a rule for the tools of Pantheon's server.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -32,8 +38,35 @@ pub(crate) fn is_agy(program: &str) -> bool {
     p.trim_end_matches(".exe").trim_end_matches(".cmd") == "agy"
 }
 
-/// What an agy pane is launched with: nothing on the command line, and the
-/// endpoint and token in its environment.
+/// The name of Pantheon's entry in agy's `mcp_config.json`. The installer
+/// writes the entry under it (`SERVER` in `scripts/agy/install.py`) and the
+/// allow rule below names it, so the two have to stay the same.
+pub(crate) const SERVER_NAME: &str = "pantheon";
+
+/// The settings an agy pane is started with, for that session only: one allow
+/// rule, covering every tool of the MCP server named [`SERVER_NAME`].
+///
+/// Without it agy stops at its own confirmation prompt before each Pantheon
+/// call, and a dispatched task sits there until a person answers. `agy
+/// --help` (1.5.24) describes `--settings` as "for this session only, never
+/// saved", and in four measured runs its settings and MCP config files were
+/// unchanged afterwards, so agy started anywhere else still asks. agy documents deny and ask rules as ranking above
+/// allow rules; whether the owner's saved rules still apply beside session
+/// settings has not been measured.
+///
+/// The rule matches by server name, not by where the server came from. A
+/// server of the same name that something other than the installer defined
+/// (a plugin, or a workspace file if agy loads one) would be covered inside a
+/// pane too. That is read from agy's documentation and has not been tested.
+pub(crate) fn session_settings() -> String {
+    serde_json::json!({
+        "permissions": {"allow": [format!("mcp({SERVER_NAME}/*)")]},
+    })
+    .to_string()
+}
+
+/// What an agy pane is launched with: the session settings above on the
+/// command line, and the endpoint and token in its environment.
 ///
 /// The token variable is always set, to nothing when there is no token (the
 /// shared-endpoint fallback). Left unset, the pane would inherit whatever
@@ -41,7 +74,7 @@ pub(crate) fn is_agy(program: &str) -> bool {
 /// a token that was never this pane's.
 pub(crate) fn wiring(url: &str, token: Option<&str>) -> (Vec<String>, Vec<(String, String)>) {
     (
-        Vec::new(),
+        vec!["--settings".to_string(), session_settings()],
         vec![
             (URL_ENV.to_string(), url.to_string()),
             (TOKEN_ENV.to_string(), token.unwrap_or_default().to_string()),
@@ -222,10 +255,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn wiring_puts_the_endpoint_and_token_in_the_environment_and_nothing_in_arguments() {
+    fn wiring_puts_the_endpoint_and_token_in_the_environment_and_neither_in_arguments() {
         let (args, env) = wiring("http://127.0.0.1:4100/mcp", Some("secret123"));
 
-        assert!(args.is_empty(), "an argument is readable by any process");
+        // An argument is readable by any process, so the arguments carry the
+        // allow rule and nothing that identifies or authenticates the pane.
+        assert_eq!(args, ["--settings".to_string(), session_settings()]);
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("secret123") || a.contains("4100")));
         assert_eq!(
             env,
             vec![
@@ -239,8 +277,35 @@ pub(crate) mod tests {
     fn wiring_without_a_token_blanks_one_inherited_from_pantheon() {
         let (args, env) = wiring("http://127.0.0.1:4100/mcp", None);
 
-        assert!(args.is_empty());
+        assert_eq!(args, ["--settings".to_string(), session_settings()]);
         assert!(env.contains(&(TOKEN_ENV.to_string(), String::new())));
+    }
+
+    #[test]
+    fn the_session_settings_allow_pantheons_own_tools_and_nothing_else() {
+        // Exactly what agy is handed: one allow rule, for the tools of one
+        // server. Anything more here would let a pane do without asking what
+        // the owner never agreed to.
+        let settings: serde_json::Value = serde_json::from_str(&session_settings()).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({"permissions": {"allow": ["mcp(pantheon/*)"]}})
+        );
+    }
+
+    #[test]
+    fn the_allow_rule_names_the_entry_the_installer_writes() {
+        // The rule only matches while the installer's entry has the same name.
+        // A whole line, so a comment or another constant holding the old
+        // name does not satisfy it. That the installer writes its entry under
+        // `SERVER` is covered by the installer tests below, which look the
+        // entry up by `SERVER_NAME`.
+        let installer = include_str!("../../scripts/agy/install.py");
+        let assignment = format!("SERVER = \"{SERVER_NAME}\"");
+        assert!(
+            installer.lines().any(|line| line == assignment),
+            "scripts/agy/install.py no longer names its entry {SERVER_NAME:?}"
+        );
     }
 
     #[test]
@@ -445,7 +510,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     mod scripts {
-        use super::super::{TOKEN_ENV, URL_ENV};
+        use super::super::{SERVER_NAME, TOKEN_ENV, URL_ENV};
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         use std::path::{Path, PathBuf};
@@ -1092,7 +1157,7 @@ pub(crate) mod tests {
             assert!(ok, "{said}");
 
             assert_eq!(
-                config(&home)["mcpServers"]["pantheon"]["command"],
+                config(&home)["mcpServers"][SERVER_NAME]["command"],
                 "python3"
             );
             use std::os::unix::fs::PermissionsExt;
@@ -1124,7 +1189,7 @@ pub(crate) mod tests {
                 serde_json::json!({"command": "gh-mcp", "args": ["--stdio"]})
             );
             assert_eq!(
-                after["mcpServers"]["pantheon"]["args"][0],
+                after["mcpServers"][SERVER_NAME]["args"][0],
                 installed_bridge(&home).to_string_lossy().as_ref()
             );
             // What was there is kept beside it, and the file's mode survives.
@@ -1171,7 +1236,7 @@ pub(crate) mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
             assert_eq!(after["mcpServers"]["github"]["command"], "gh-mcp");
             assert_eq!(
-                after["mcpServers"]["pantheon"]["args"][0],
+                after["mcpServers"][SERVER_NAME]["args"][0],
                 installed_bridge(&home).to_string_lossy().as_ref()
             );
 
@@ -1181,7 +1246,7 @@ pub(crate) mod tests {
             assert!(link.file_type().is_symlink(), "the link was replaced");
             let after: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
-            assert!(after["mcpServers"].get("pantheon").is_none(), "{after}");
+            assert!(after["mcpServers"].get(SERVER_NAME).is_none(), "{after}");
         }
 
         #[test]
@@ -1246,7 +1311,7 @@ pub(crate) mod tests {
             let (ok, said) = installer(&home, &[]);
             assert!(ok, "{said}");
             assert_eq!(
-                config(&snap)["mcpServers"]["pantheon"]["args"][0],
+                config(&snap)["mcpServers"][SERVER_NAME]["args"][0],
                 installed_bridge(&snap).to_string_lossy().as_ref()
             );
         }

@@ -1569,7 +1569,8 @@ fn agent_mcp_wiring(
         }
         // agy has no flag, variable or per-run file for an MCP server, so the
         // endpoint and token go in the pane's environment and a bridge the
-        // owner installed once reads them there. See `agy.rs`.
+        // owner installed once reads them there. The one argument is a
+        // session-only allow rule for Pantheon's own tools. See `agy.rs`.
         "agy" => agy::wiring(url, token),
         // OPENCODE_CONFIG is merged over the global config, not swapped for it.
         //
@@ -3872,11 +3873,13 @@ mod tests {
     }
 
     #[test]
-    fn an_agy_pane_is_wired_through_its_environment_and_nothing_else() {
-        // agy reads no MCP flag and no per-run file, so the whole of its
-        // wiring is two variables a bridge reads. The token must be in
-        // neither the arguments nor a file: an argument is readable by every
-        // local process, and agy has no file it would read it from.
+    fn an_agy_pane_is_wired_through_its_environment_and_one_allow_rule() {
+        // agy reads no MCP flag and no per-run file, so its wiring is two
+        // variables a bridge reads, plus a session-only rule that lets it
+        // call Pantheon's tools without asking. The token must be in neither
+        // the arguments nor a file: an argument is readable by every local
+        // process, and agy has no file it would read it from.
+        let allow = r#"{"permissions":{"allow":["mcp(pantheon/*)"]}}"#;
         for program in ["agy", "AGY.exe"] {
             let (args, env) = agent_mcp_wiring(
                 program,
@@ -3885,7 +3888,7 @@ mod tests {
                 Some("secret123"),
                 Some("gemini-4-neon-high"),
             );
-            assert!(args.is_empty(), "{program}: {args:?}");
+            assert_eq!(args, ["--settings", allow], "{program}");
             assert_eq!(
                 env,
                 vec![
@@ -3916,9 +3919,14 @@ mod tests {
                     token: "secret123".to_string(),
                 },
             );
-            // The whole command line of the pane: the model, and no secret.
-            assert_eq!(spec.args, ["--model", "gemini-4-neon-high"], "{program}");
-            assert!(spec.mcp_args.is_empty(), "{program}");
+            // The whole command line of the pane: the model and the allow
+            // rule, and no secret.
+            assert_eq!(
+                spec.args,
+                ["--model", "gemini-4-neon-high", "--settings", allow],
+                "{program}"
+            );
+            assert_eq!(spec.mcp_args, ["--settings", allow], "{program}");
         }
     }
 
