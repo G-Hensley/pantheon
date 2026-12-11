@@ -128,6 +128,16 @@ export const initProjectRepo = (dir: string): Promise<void> =>
 export const listModels = (program: string): Promise<string[]> =>
   invoke("list_models", { program });
 
+// One Claude Code alias and the model it resolves to today ("fable",
+// "Fable 5.2"). The launcher passes the alias, so the name is display only.
+export type ClaudeModel = { alias: string; name: string };
+
+// claude has no list command, so the backend reads the model catalog Claude
+// Code caches on disk. Empty when there is no cache or it cannot be read;
+// the launcher then shows its built-in aliases without versions.
+export const listClaudeModels = (): Promise<ClaudeModel[]> =>
+  invoke("list_claude_models");
+
 // ---- Conductor ----
 // One question a working agent put to the conductor, and the answer (empty
 // while still open). Mirrors `Exchange` in src-tauri/src/mcp.rs.

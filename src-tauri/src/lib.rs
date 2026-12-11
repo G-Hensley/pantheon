@@ -435,6 +435,14 @@ fn run_with_timeout(
     Ok((status, out, err))
 }
 
+#[tauri::command(rename = "list_models")]
+async fn list_launcher_models(program: String) -> Result<Vec<String>, String> {
+    // Process startup, output collection and timeout polling are blocking.
+    tauri::async_runtime::spawn_blocking(move || list_models(program))
+        .await
+        .map_err(|e| format!("failed to run model listing: {e}"))?
+}
+
 /// List the models a CLI offers, for the launcher's model picker.
 ///
 /// opencode and codex both have a list command; every other program returns
@@ -444,7 +452,6 @@ fn run_with_timeout(
 /// to the listable slugs. The child is given `LIST_MODELS_TIMEOUT` to finish
 /// and is killed if it overruns, so a hung child cannot hang the launcher
 /// with it.
-#[tauri::command]
 fn list_models(program: String) -> Result<Vec<String>, String> {
     if is_codex(&program) {
         let mut cmd = Command::new(&program);
@@ -469,6 +476,225 @@ fn list_models(program: String) -> Result<Vec<String>, String> {
         return Err(format!("'{program} models' failed: {}", err.trim()));
     }
     Ok(parse_and_filter_models(&out))
+}
+
+/// One entry of the Claude Code model row: the alias the launcher passes to
+/// `--model`, and the name of the model that alias currently resolves to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct ClaudeModel {
+    alias: String,
+    name: String,
+}
+
+/// Largest catalog cache file `list_claude_models` will read. The real file
+/// is about 16 KiB; the cap only keeps a surprise from being read whole.
+const CLAUDE_CATALOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether `alias` is safe to hand to `claude --model`. The value comes from a
+/// file on disk, so it is held to the shape a model alias has: it cannot start
+/// with `-` and be read as a flag, and it cannot carry whitespace or control
+/// characters.
+fn is_plain_model_alias(alias: &str) -> bool {
+    let mut chars = alias.chars();
+    let starts_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    starts_ok
+        && alias.len() <= 64
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Reduce Claude Code's model catalog cache to the aliases the launcher
+/// offers, each with the name of the model it resolves to today ("fable" ->
+/// "Fable 5.2"). The launcher still passes the alias, so a pane always gets
+/// the newest model of that family; the name is display only.
+///
+/// Aliases come out in the order their target models appear in the catalog,
+/// which is the order Claude Code's own picker uses. An alias whose target is
+/// not listed keeps the target id as its name and sorts last. Anything that
+/// does not parse yields an empty list: the cache is another program's
+/// internal file with no published format, so the launcher treats "cannot
+/// read it" as "no names" and falls back to bare aliases.
+fn parse_claude_model_catalog(raw: &str) -> Vec<ClaudeModel> {
+    // Read as loose JSON rather than into fixed structs: this file is Claude
+    // Code's own and can change shape, so an entry that does not fit is
+    // skipped instead of costing every other alias its name.
+    let Ok(file) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let config = &file["catalog"]["config"];
+    // (id, name) of each listed model, in catalog order.
+    let models: Vec<(&str, Option<&str>)> = config["models"]
+        .as_array()
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|m| Some((m["id"].as_str()?, m["name"].as_str())))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Position of each id's first listing, built once so that naming the
+    // aliases is not a scan of the model list per alias.
+    let mut position_of: HashMap<&str, usize> = HashMap::with_capacity(models.len());
+    for (position, (id, _)) in models.iter().enumerate() {
+        position_of.entry(id).or_insert(position);
+    }
+    let Some(targets) = config["provider_alias_targets"].as_object() else {
+        return Vec::new();
+    };
+    let targets: std::collections::BTreeMap<&str, &serde_json::Value> =
+        targets.iter().map(|(k, v)| (k.as_str(), v)).collect();
+
+    // (position of the target in the catalog, alias, name). BTreeMap iteration
+    // is already alias-sorted and the sort below is stable, so aliases that
+    // tie (two unlisted targets) come out in alias order.
+    let mut entries: Vec<(usize, ClaudeModel)> = targets
+        .into_iter()
+        .filter(|(alias, _)| is_plain_model_alias(alias))
+        .filter_map(|(alias, target)| {
+            let id = target["default"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())?;
+            let found = position_of.get(id).copied();
+            let name = found
+                .and_then(|i| models[i].1)
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(id);
+            Some((
+                found.unwrap_or(usize::MAX),
+                ClaudeModel {
+                    alias: alias.to_string(),
+                    name: name.to_string(),
+                },
+            ))
+        })
+        .collect();
+    entries.sort_by_key(|(position, _)| *position);
+    entries.into_iter().map(|(_, model)| model).collect()
+}
+
+/// Claude Code's config directory: `CLAUDE_CONFIG_DIR` when set, otherwise
+/// `.claude` under the user's home.
+fn claude_config_dir() -> Option<PathBuf> {
+    claude_config_dir_from(|name| std::env::var_os(name), cfg!(windows))
+}
+
+/// `claude_config_dir` over a given environment lookup. An empty value
+/// counts as unset; the home variable is `USERPROFILE` on Windows and `HOME`
+/// elsewhere.
+fn claude_config_dir_from(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    if let Some(dir) = set("CLAUDE_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    set(if windows { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".claude"))
+}
+
+/// The most recently written Claude Code CLI catalog cache in `dir`, if any.
+/// Claude Code keeps one `<account>-cc.json` per signed-in account and
+/// rewrites it whenever it refreshes its model list; `-ccd.json` and
+/// `published-*.json` beside it belong to other surfaces and are skipped.
+fn newest_claude_catalog(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with("-cc.json"))
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() || meta.len() > CLAUDE_CATALOG_MAX_BYTES {
+                return None;
+            }
+            Some((meta.modified().ok()?, entry.path()))
+        })
+        // Path breaks a tie in write time, so the choice never depends on
+        // the order the directory happens to list its entries in.
+        .max()
+        .map(|(_, path)| path)
+}
+
+/// The Claude Code aliases the launcher offers and what each resolves to,
+/// read from the newest catalog cache under `config_dir`.
+fn claude_models_in(config_dir: &Path) -> Vec<ClaudeModel> {
+    newest_claude_catalog(&config_dir.join("cache").join("model-catalog"))
+        .and_then(|path| {
+            // The size was checked when the file was chosen; `take` holds the
+            // read to the same bound if it has grown since.
+            let mut raw = String::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(CLAUDE_CATALOG_MAX_BYTES)
+                .read_to_string(&mut raw)
+                .ok()?;
+            Some(raw)
+        })
+        .map(|raw| parse_claude_model_catalog(&raw))
+        .unwrap_or_default()
+}
+
+/// The switches that move Claude Code off Anthropic's own API, as named in
+/// Claude Code 2.1. Matched by name, not by the `CLAUDE_CODE_USE_` prefix:
+/// that prefix also carries unrelated switches (`..._POWERSHELL_TOOL`).
+const CLAUDE_PROVIDER_SWITCHES: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+];
+
+/// Whether the environment points Claude Code at something other than
+/// Anthropic's own API: one of `CLAUDE_PROVIDER_SWITCHES` turned on, or a
+/// custom `ANTHROPIC_BASE_URL`. The catalog gives a different target per
+/// provider for some aliases ("opus" is an older model on a gateway), and
+/// only the default target is read here, so under another provider the names
+/// could be wrong. A wrong version is worse than none. A provider chosen in
+/// Claude Code's own settings file, or by a switch added after this list, is
+/// not visible here.
+fn claude_uses_another_provider<K, V>(env: impl IntoIterator<Item = (K, V)>) -> bool
+where
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    env.into_iter().any(|(key, value)| {
+        let key = key.as_ref().to_string_lossy();
+        let value = value.as_ref().to_string_lossy();
+        let value = value.trim();
+        if key == "ANTHROPIC_BASE_URL" {
+            return !value.is_empty();
+        }
+        CLAUDE_PROVIDER_SWITCHES.contains(&key.as_ref())
+            && !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "no" | "off"
+            )
+    })
+}
+
+/// The Claude Code model row for the launcher. `claude` has no command that
+/// lists models, so this reads the catalog Claude Code itself caches on disk.
+/// Read only, and never an error: with no cache (Claude Code not yet run on
+/// this machine), an unreadable one, or an environment that selects another
+/// provider (see `claude_uses_another_provider`) the list is empty and the
+/// launcher shows its built-in aliases without versions.
+#[tauri::command]
+async fn list_claude_models() -> Vec<ClaudeModel> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if claude_uses_another_provider(std::env::vars_os()) {
+            return Vec::new();
+        }
+        claude_config_dir()
+            .map(|dir| claude_models_in(&dir))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Whether the Enter that submits a prompt can be sent yet.
@@ -2425,7 +2651,8 @@ pub fn run() {
             set_project,
             project_is_repo,
             init_project_repo,
-            list_models,
+            list_launcher_models,
+            list_claude_models,
             human_dispatch,
             list_session_requests,
             initialize_sessions,
@@ -2525,14 +2752,15 @@ mod tests {
     }
 
     use super::{
-        agent_mcp_wiring, build_command, choose_worktree, compatible_app_data_dir,
-        delivery_allowance_ms, is_agent_cli, is_codex, is_opencode, is_paid_openrouter_model,
-        list_models, migrate_legacy_dir, opencode_model_guard, parse_and_filter_codex_models,
-        parse_and_filter_models, ready_to_submit, requested_host, resolve_isolation,
+        agent_mcp_wiring, build_command, choose_worktree, claude_config_dir_from, claude_models_in,
+        claude_uses_another_provider, compatible_app_data_dir, delivery_allowance_ms, is_agent_cli,
+        is_codex, is_opencode, is_paid_openrouter_model, list_models, migrate_legacy_dir,
+        opencode_model_guard, parse_and_filter_codex_models, parse_and_filter_models,
+        parse_claude_model_catalog, ready_to_submit, requested_host, resolve_isolation,
         run_with_timeout, submit_ceiling_ms, submit_floor_ms, validate_human_dispatch, worktree,
-        ActiveHeadless, IsolationReason, SessionManager, SpawnErrorKind, SpawnRollback,
-        CODEX_TOKEN_ENV, SUBMIT_BYTES_PER_MS, SUBMIT_CEILING_MS, SUBMIT_DELIVERY_CAP_MS,
-        SUBMIT_FLOOR_MS, SUBMIT_QUIET_MS,
+        ActiveHeadless, ClaudeModel, IsolationReason, SessionManager, SpawnErrorKind,
+        SpawnRollback, CLAUDE_CATALOG_MAX_BYTES, CODEX_TOKEN_ENV, SUBMIT_BYTES_PER_MS,
+        SUBMIT_CEILING_MS, SUBMIT_DELIVERY_CAP_MS, SUBMIT_FLOOR_MS, SUBMIT_QUIET_MS,
     };
     use std::fs;
     use std::process::Command;
@@ -3802,6 +4030,327 @@ mod tests {
             list_models("bash".to_string()).unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    /// The shape Claude Code 2.1.341 writes, cut down to the fields read here
+    /// plus a few it carries that must be ignored.
+    const CLAUDE_CATALOG: &str = r#"{
+        "version": 2, "fetchedAt": 1, "staleAt": 2,
+        "catalog": {"surface": "cc", "state": {"model": "claude-opus-5-5"}, "config": {
+            "id": "x",
+            "models": [
+                {"id": "claude-opus-5-5", "name": "Opus 5.5", "short_name": "Opus", "section": "main"},
+                {"id": "claude-fable-5-2", "name": "Fable 5.2", "runtime": {"a": 1}},
+                {"id": "claude-sonnet-5-5", "name": "Sonnet 5.5"},
+                {"id": "claude-haiku-5-5", "name": "Haiku 5.5"},
+                {"id": "claude-fable-5-1", "name": "Fable 5.1", "section": "overflow"}
+            ],
+            "provider_alias_targets": {
+                "fable": {"default": "claude-fable-5-2", "per_provider": {"gateway": "claude-fable-5"}},
+                "haiku": {"default": "claude-haiku-5-5"},
+                "opus": {"default": "claude-opus-5-5"},
+                "sonnet": {"default": "claude-sonnet-5-5"}
+            }
+        }}
+    }"#;
+
+    fn claude_model(alias: &str, name: &str) -> ClaudeModel {
+        ClaudeModel {
+            alias: alias.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn parse_claude_model_catalog_names_each_alias_in_catalog_order() {
+        assert_eq!(
+            parse_claude_model_catalog(CLAUDE_CATALOG),
+            vec![
+                claude_model("opus", "Opus 5.5"),
+                claude_model("fable", "Fable 5.2"),
+                claude_model("sonnet", "Sonnet 5.5"),
+                claude_model("haiku", "Haiku 5.5"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_claude_model_catalog_keeps_an_alias_whose_target_is_unlisted_or_unnamed() {
+        let raw = r#"{"catalog": {"config": {
+            "models": [{"id": "claude-opus-9"}, {"id": "claude-sonnet-9", "name": "  "}],
+            "provider_alias_targets": {
+                "zeta": {"default": "claude-zeta-1"},
+                "sonnet": {"default": "claude-sonnet-9"},
+                "opus": {"default": "claude-opus-9"},
+                "alpha": {"default": "claude-alpha-1"},
+                "empty": {"default": " "},
+                "none": {}
+            }
+        }}}"#;
+        assert_eq!(
+            parse_claude_model_catalog(raw),
+            vec![
+                claude_model("opus", "claude-opus-9"),
+                claude_model("sonnet", "claude-sonnet-9"),
+                claude_model("alpha", "claude-alpha-1"),
+                claude_model("zeta", "claude-zeta-1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_claude_model_catalog_uses_the_first_listing_of_a_repeated_id() {
+        let raw = r#"{"catalog": {"config": {
+            "models": [
+                {"id": "claude-sonnet-9", "name": "Sonnet 9"},
+                {"id": "claude-opus-9", "name": "Opus 9"},
+                {"id": "claude-sonnet-9", "name": "Sonnet 9 again"}
+            ],
+            "provider_alias_targets": {
+                "opus": {"default": "claude-opus-9"},
+                "sonnet": {"default": "claude-sonnet-9"}
+            }
+        }}}"#;
+        assert_eq!(
+            parse_claude_model_catalog(raw),
+            vec![
+                claude_model("sonnet", "Sonnet 9"),
+                claude_model("opus", "Opus 9"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_claude_model_catalog_drops_aliases_that_are_not_plain_ids() {
+        let raw = r#"{"catalog": {"config": {
+            "models": [],
+            "provider_alias_targets": {
+                "--dangerously-skip-permissions": {"default": "m"},
+                "two words": {"default": "m"},
+                "Opus": {"default": "m"},
+                "": {"default": "m"},
+                "opus-4.8_x": {"default": "m"}
+            }
+        }}}"#;
+        assert_eq!(
+            parse_claude_model_catalog(raw),
+            vec![claude_model("opus-4.8_x", "m")]
+        );
+    }
+
+    #[test]
+    fn parse_claude_model_catalog_of_unreadable_input_is_empty() {
+        assert!(parse_claude_model_catalog("").is_empty());
+        assert!(parse_claude_model_catalog("{not json").is_empty());
+        assert!(parse_claude_model_catalog(r#"{"catalog": {}}"#).is_empty());
+        assert!(parse_claude_model_catalog(r#"{"catalog": {"config": {}}}"#).is_empty());
+        assert!(parse_claude_model_catalog(r#"{"catalog": {"config": []}}"#).is_empty());
+        assert!(parse_claude_model_catalog(
+            r#"{"catalog": {"config": {"provider_alias_targets": ["opus"]}}}"#
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn parse_claude_model_catalog_skips_entries_that_do_not_fit() {
+        let raw = r#"{"catalog": {"config": {
+            "models": [
+                {"name": "no id"},
+                "a section marker",
+                {"id": "claude-opus-9", "name": "Opus 9"},
+                {"id": "claude-haiku-9", "name": 9}
+            ],
+            "provider_alias_targets": {
+                "opus": {"default": "claude-opus-9"},
+                "haiku": {"default": "claude-haiku-9"},
+                "sonnet": "claude-sonnet-9",
+                "fable": {"default": 7}
+            }
+        }}}"#;
+        assert_eq!(
+            parse_claude_model_catalog(raw),
+            vec![
+                claude_model("opus", "Opus 9"),
+                claude_model("haiku", "claude-haiku-9"),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_models_in_reads_the_newest_cli_catalog_and_skips_other_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache").join("model-catalog");
+        std::fs::create_dir_all(&cache).unwrap();
+        let older = r#"{"catalog": {"config": {"models": [{"id": "a", "name": "Old 1"}],
+            "provider_alias_targets": {"opus": {"default": "a"}}}}}"#;
+        let stamp = |name: &str, body: &str, age_secs: u64| {
+            let path = cache.join(name);
+            std::fs::write(&path, body).unwrap();
+            let when = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        stamp("acct-one-cc.json", older, 3600);
+        stamp("acct-two-cc.json", CLAUDE_CATALOG, 60);
+        // Newer than both, but not the CLI's catalog.
+        stamp("acct-two-ccd.json", older, 1);
+        stamp("published-abc.json", older, 1);
+        stamp("acct-two-cc.badges.json", older, 1);
+
+        let models = claude_models_in(dir.path());
+        assert_eq!(models.first(), Some(&claude_model("opus", "Opus 5.5")));
+        assert_eq!(models.len(), 4);
+    }
+
+    #[test]
+    fn claude_models_in_breaks_a_write_time_tie_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache").join("model-catalog");
+        std::fs::create_dir_all(&cache).unwrap();
+        let when = std::time::SystemTime::now() - Duration::from_secs(120);
+        for (name, model) in [("b-cc.json", "From B"), ("a-cc.json", "From A")] {
+            let path = cache.join(name);
+            let body = format!(
+                r#"{{"catalog": {{"config": {{"models": [{{"id": "m", "name": "{model}"}}],
+                    "provider_alias_targets": {{"opus": {{"default": "m"}}}}}}}}}}"#
+            );
+            std::fs::write(&path, body).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        assert_eq!(
+            claude_models_in(dir.path()),
+            vec![claude_model("opus", "From B")]
+        );
+    }
+
+    #[test]
+    fn claude_models_in_skips_an_oversized_catalog_and_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache").join("model-catalog");
+        std::fs::create_dir_all(&cache).unwrap();
+        let catalog = |name: &str| {
+            format!(
+                r#"{{"catalog": {{"config": {{"models": [{{"id": "m", "name": "{name}"}}],
+                    "provider_alias_targets": {{"opus": {{"default": "m"}}}}}}}}}}"#
+            )
+        };
+        // Valid JSON, one byte over the cap once padded, and the newest file.
+        let mut oversized = catalog("Too Big");
+        let padding = CLAUDE_CATALOG_MAX_BYTES as usize + 1 - oversized.len();
+        oversized.push_str(&" ".repeat(padding));
+        std::fs::write(cache.join("z-big-cc.json"), oversized).unwrap();
+        // A directory with a catalog's name is not a catalog.
+        std::fs::create_dir(cache.join("zz-dir-cc.json")).unwrap();
+
+        let small = cache.join("a-small-cc.json");
+        std::fs::write(&small, catalog("Small")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&small)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+
+        assert_eq!(
+            claude_models_in(dir.path()),
+            vec![claude_model("opus", "Small")]
+        );
+
+        // With only the oversized file and the directory left, there are no names.
+        std::fs::remove_file(&small).unwrap();
+        assert!(claude_models_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn claude_config_dir_from_prefers_the_override_then_the_home_directory() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        assert_eq!(
+            claude_config_dir_from(
+                env(&[
+                    ("CLAUDE_CONFIG_DIR", "/elsewhere"),
+                    ("HOME", "/home/someone")
+                ]),
+                false
+            ),
+            Some(PathBuf::from("/elsewhere"))
+        );
+        // An empty override is no override.
+        assert_eq!(
+            claude_config_dir_from(
+                env(&[("CLAUDE_CONFIG_DIR", ""), ("HOME", "/home/someone")]),
+                false
+            ),
+            Some(Path::new("/home/someone").join(".claude"))
+        );
+        // Each platform reads its own home variable and ignores the other's.
+        let both: &[(&str, &str)] = &[("HOME", "/unix-home"), ("USERPROFILE", "/windows-home")];
+        assert_eq!(
+            claude_config_dir_from(env(both), false),
+            Some(Path::new("/unix-home").join(".claude"))
+        );
+        assert_eq!(
+            claude_config_dir_from(env(both), true),
+            Some(Path::new("/windows-home").join(".claude"))
+        );
+        assert_eq!(
+            claude_config_dir_from(env(&[("HOME", "/unix-home")]), true),
+            None
+        );
+        assert_eq!(claude_config_dir_from(env(&[("HOME", "")]), false), None);
+        assert_eq!(claude_config_dir_from(env(&[]), false), None);
+    }
+
+    #[test]
+    fn claude_uses_another_provider_reads_the_provider_switches() {
+        let none: [(&str, &str); 0] = [];
+        assert!(!claude_uses_another_provider(none));
+        assert!(!claude_uses_another_provider([
+            ("HOME", "/home/someone"),
+            ("ANTHROPIC_API_KEY", "set"),
+            ("CLAUDE_CONFIG_DIR", "/elsewhere"),
+            ("CLAUDE_CODE_USE_BEDROCK", "0"),
+            ("CLAUDE_CODE_USE_VERTEX", " false "),
+            ("CLAUDE_CODE_USE_FOUNDRY", ""),
+            ("ANTHROPIC_BASE_URL", "  "),
+            // Same prefix, not a provider.
+            ("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1"),
+        ]));
+        for (key, value) in [
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("CLAUDE_CODE_USE_VERTEX", "true"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+            ("CLAUDE_CODE_USE_GATEWAY", "yes"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.example"),
+        ] {
+            assert!(
+                claude_uses_another_provider([("HOME", "/home/someone"), (key, value)]),
+                "{key}={value} should count as another provider"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_models_in_is_empty_without_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(claude_models_in(dir.path()).is_empty());
+        std::fs::create_dir_all(dir.path().join("cache").join("model-catalog")).unwrap();
+        assert!(claude_models_in(dir.path()).is_empty());
     }
 
     #[test]

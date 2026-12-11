@@ -40,6 +40,7 @@ import {
   type SessionType,
 } from "./lib/ipc";
 import { useSessionRequests } from "./lib/useSessionRequests";
+import { useModelCatalog } from "./lib/useModelCatalog";
 import { useWorktreeEvents } from "./lib/useWorktreeEvents";
 import { useExitEvents } from "./lib/useExitEvents";
 import {
@@ -143,6 +144,7 @@ function App() {
   // the exact set of panes that roster is about to spawn.
   const savedConductorId = useRef(loadConductorId(scope)).current;
   const [launcherOpen, setLauncherOpen] = useState(false);
+  const modelCatalog = useModelCatalog();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -969,6 +971,7 @@ const colorMap = useMemo(() => brainColorMap(brainList), [brainList]);
       {launcherOpen && (
         <SessionLauncher
           project={project}
+          modelCatalog={modelCatalog}
           onPick={addSession}
           onClose={() => setLauncherOpen(false)}
         />

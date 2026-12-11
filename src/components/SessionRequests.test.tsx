@@ -7,7 +7,7 @@ function request(overrides: Partial<SessionRequest> = {}): SessionRequest {
   return {
     request_id: "req-1",
     kind: "claude",
-    model: "claude-sonnet-5",
+    model: "sonnet-fixture",
     model_verified: true,
     reason: "need a helper session",
     isolate: true,
@@ -54,7 +54,7 @@ describe("<SessionRequests>", () => {
   it("shows host, model, project, isolation, brain and reason for an open request", () => {
     render(<SessionRequests {...baseProps({ list: list({ requests: [request()] }) })} />);
     expect(screen.getByText("claude")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("claude-sonnet-5")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("sonnet-fixture")).toBeInTheDocument();
     expect(screen.getByText("/repo")).toBeInTheDocument();
     expect(screen.getByText("isolated")).toBeInTheDocument();
     expect(screen.getByText("brain: main")).toBeInTheDocument();
@@ -84,7 +84,7 @@ describe("<SessionRequests>", () => {
 
   it("labels an edited model as unverified even if the original model was verified", () => {
     render(<SessionRequests {...baseProps({ list: list({ requests: [request({ model_verified: true })] }) })} />);
-    fireEvent.change(screen.getByDisplayValue("claude-sonnet-5"), { target: { value: "claude-opus-5" } });
+    fireEvent.change(screen.getByDisplayValue("sonnet-fixture"), { target: { value: "opus-fixture" } });
     expect(screen.getByText("edited — unverified custom model")).toBeInTheDocument();
   });
 
@@ -98,9 +98,9 @@ describe("<SessionRequests>", () => {
   it("Approve sends the trimmed edited model when the human changed it", () => {
     const onApprove = vi.fn();
     render(<SessionRequests {...baseProps({ list: list({ requests: [request()] }), onApprove })} />);
-    fireEvent.change(screen.getByDisplayValue("claude-sonnet-5"), { target: { value: "  claude-opus-5  " } });
+    fireEvent.change(screen.getByDisplayValue("sonnet-fixture"), { target: { value: "  opus-fixture  " } });
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
-    expect(onApprove).toHaveBeenCalledWith("req-1", "claude-opus-5");
+    expect(onApprove).toHaveBeenCalledWith("req-1", "opus-fixture");
   });
 
   it("Deny calls onDeny with the request id", () => {
@@ -154,7 +154,7 @@ describe("<SessionRequests>", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Deny" })).toBeDisabled();
-    expect(screen.getByDisplayValue("claude-sonnet-5")).toBeDisabled();
+    expect(screen.getByDisplayValue("sonnet-fixture")).toBeDisabled();
   });
 
   // Reset discards every pending request. Doing that before the backend has

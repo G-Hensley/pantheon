@@ -488,8 +488,15 @@ button.ghost.on {
   overflow: hidden;
 }
 
-.launcher-title {
+.launcher-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 12px 14px 8px;
+}
+
+.launcher-title {
   font-size: 12px;
   color: var(--dim);
   text-transform: uppercase;
@@ -539,9 +546,51 @@ button.ghost.on {
   font-size: 11px;
   font-family: "JetBrains Mono", Consolas, monospace;
   color: var(--txt);
-  background: var(--panel2);
+  background-color: var(--panel2);
   border: 1px solid var(--edge);
   border-radius: 4px;
+}
+
+/* Without this WebKitGTK draws the system's own light dropdown and ignores
+   the colours a select is given. The arrow is two gradients so it follows
+   the theme. Shared by every select in the app; each sets its own
+   background-color (not the background shorthand, which would clear the
+   arrow) and its own right padding. */
+.ll-model-select,
+.dispatch-select {
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  color-scheme: dark;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--dim) 50%),
+    linear-gradient(135deg, var(--dim) 50%, transparent 50%);
+  background-position:
+    right 11px center,
+    right 7px center;
+  background-size: 4px 4px;
+  background-repeat: no-repeat;
+}
+
+:root[data-light="true"] .ll-model-select,
+:root[data-light="true"] .dispatch-select {
+  color-scheme: light;
+}
+
+.ll-model-select {
+  padding-right: 22px;
+}
+
+/* The open list, where the platform lets a page colour it. */
+.ll-model-select option,
+.ll-model-select optgroup {
+  color: var(--txt);
+  background: var(--panel2);
+}
+
+.dispatch-select option {
+  color: var(--txt);
+  background: var(--panel);
 }
 
 .ll-model-input::placeholder {
@@ -554,7 +603,7 @@ button.ghost.on {
   border-color: var(--acc);
 }
 
-.ll-model-loading {
+.ll-model-note {
   display: block;
   margin-top: 4px;
   color: var(--dim);
@@ -1491,11 +1540,10 @@ button.ghost.on {
 .dispatch-select {
   font: inherit;
   color: var(--txt);
-  background: var(--panel);
+  background-color: var(--panel);
   border: 1px solid var(--edge);
   border-radius: 8px;
-  padding: 8px 10px;
-  cursor: pointer;
+  padding: 8px 26px 8px 10px;
 }
 
 .dispatch-select:focus {
