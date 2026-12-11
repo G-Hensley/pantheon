@@ -444,6 +444,18 @@ async fn list_launcher_models(program: String) -> Result<Vec<String>, String> {
         .map_err(|e| format!("failed to run model listing: {e}"))?
 }
 
+/// Run agy's model listing, given as `cmd` and named `shown` in any error,
+/// and read the ids out of it. Split from `list_models` so the failures are
+/// testable without an agy on the machine.
+fn agy_models_from(cmd: Command, shown: &str) -> Result<Vec<String>, String> {
+    let (status, out, err) =
+        run_with_timeout(cmd, LIST_MODELS_TIMEOUT).map_err(|e| format!("'{shown}' {e}"))?;
+    if !status.success() {
+        return Err(format!("'{shown}' failed: {}", err.trim()));
+    }
+    Ok(agy::parse_models(&out))
+}
+
 /// List the models a CLI offers, for the launcher's model picker.
 ///
 /// opencode, codex and agy each have a list command; every other program
@@ -469,12 +481,7 @@ fn list_models(program: String) -> Result<Vec<String>, String> {
     if agy::is_agy(&program) {
         let mut cmd = Command::new(&program);
         cmd.arg("models");
-        let (status, out, err) = run_with_timeout(cmd, LIST_MODELS_TIMEOUT)
-            .map_err(|e| format!("'{program} models' {e}"))?;
-        if !status.success() {
-            return Err(format!("'{program} models' failed: {}", err.trim()));
-        }
-        return Ok(agy::parse_models(&out));
+        return agy_models_from(cmd, &format!("{program} models"));
     }
 
     if !is_opencode(&program) {
@@ -1935,13 +1942,7 @@ async fn spawn_session_inner(
     // somewhere else without saying so. Refused before a worktree exists, so
     // there is nothing to unwind.
     if agy::is_agy(&program) {
-        let isolated = isolate.unwrap_or(false);
-        let runs_in = if isolated {
-            worktree::base_dir()
-        } else {
-            project.clone()
-        };
-        if let Some(reason) = agy::snap_refusal(&program, &runs_in, isolated) {
+        if let Some(reason) = agy::snap_refusal(&program, &project, isolate.unwrap_or(false)) {
             return Err(SpawnError::failed(reason));
         }
     }
@@ -4117,6 +4118,41 @@ mod tests {
             list_models("bash".to_string()).unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_agy_model_listing_reads_ids_and_reports_each_way_it_can_fail() {
+        // `sh` stands in for agy, so nothing is written and then executed.
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            cmd
+        };
+
+        assert_eq!(
+            super::agy_models_from(
+                sh(r"printf 'gemini-a\tGemini A\nnot a model line\ngemini-b\tGemini B\n'"),
+                "agy models"
+            )
+            .unwrap(),
+            ["gemini-a", "gemini-b"]
+        );
+
+        // A listing that fails says so with what agy printed, and offers no
+        // models from whatever reached stdout first.
+        let failed = super::agy_models_from(
+            sh(r"printf 'gemini-a\tGemini A\n'; echo 'not signed in' >&2; exit 3"),
+            "agy models",
+        )
+        .unwrap_err();
+        assert_eq!(failed, "'agy models' failed: not signed in");
+
+        // No agy on the machine.
+        let missing =
+            super::agy_models_from(Command::new("/nonexistent/pantheon-test/agy"), "agy models")
+                .unwrap_err();
+        assert!(missing.starts_with("'agy models' "), "{missing}");
     }
 
     /// The shape Claude Code 2.1.341 writes, cut down to the fields read here

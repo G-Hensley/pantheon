@@ -56,6 +56,7 @@ pub(crate) fn wiring(url: &str, token: Option<&str>) -> (Vec<String>, Vec<(Strin
 /// dropped rather than offered as a model.
 pub(crate) fn parse_models(raw: &str) -> Vec<String> {
     let mut models: Vec<String> = Vec::new();
+    let mut listed = std::collections::HashSet::new();
     for line in raw.lines() {
         let Some((id, _label)) = line.split_once('\t') else {
             continue;
@@ -64,7 +65,7 @@ pub(crate) fn parse_models(raw: &str) -> Vec<String> {
         if id.is_empty() || id.contains(char::is_whitespace) {
             continue;
         }
-        if !models.iter().any(|m| m == id) {
+        if listed.insert(id) {
             models.push(id.to_string());
         }
     }
@@ -163,12 +164,26 @@ fn refusal_for(
     })
 }
 
-/// Why an agy pane must not be started in `dir`, if it must not.
+/// `refusal_for` at the place a session would run: under `worktrees` when it
+/// is isolated, in `project` when it is not.
+fn refusal_where_it_runs(
+    found: Option<&Path>,
+    home: Option<&Path>,
+    project: &Path,
+    worktrees: &Path,
+    isolated: bool,
+) -> Option<String> {
+    let runs_in = if isolated { worktrees } else { project };
+    refusal_for(found, home, runs_in, isolated)
+}
+
+/// Why an agy pane must not be started for `project`, if it must not.
 ///
-/// `dir` is where the session would run: the project folder, or the folder
-/// isolated worktrees are kept in when `isolated`. Asked before a worktree is
-/// created, so a refusal leaves nothing behind.
-pub(crate) fn snap_refusal(program: &str, dir: &Path, isolated: bool) -> Option<String> {
+/// An isolated session runs under the folder isolated worktrees are kept in,
+/// so that is the folder judged when `isolated`; otherwise it is the project
+/// folder. Asked before a worktree is created, so a refusal leaves nothing
+/// behind.
+pub(crate) fn snap_refusal(program: &str, project: &Path, isolated: bool) -> Option<String> {
     if cfg!(windows) {
         return None;
     }
@@ -176,7 +191,13 @@ pub(crate) fn snap_refusal(program: &str, dir: &Path, isolated: bool) -> Option<
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    refusal_for(found.as_deref(), home.as_deref(), dir, isolated)
+    refusal_where_it_runs(
+        found.as_deref(),
+        home.as_deref(),
+        project,
+        &crate::worktree::base_dir(),
+        isolated,
+    )
 }
 
 #[cfg(test)]
@@ -190,6 +211,14 @@ pub(crate) mod tests {
         assert!(is_agy("Agy.cmd"));
         assert!(!is_agy("agy2"));
         assert!(!is_agy("codex"));
+    }
+
+    #[test]
+    fn parse_models_lists_a_repeated_id_once_where_it_first_appeared() {
+        assert_eq!(
+            parse_models("b\tB\na\tA\nb\tB again\nc\tC\na\tA\n"),
+            ["b", "a", "c"]
+        );
     }
 
     #[test]
@@ -344,6 +373,46 @@ pub(crate) mod tests {
             .expect("a project outside home is refused");
         assert!(shared.contains("under your home directory"), "{shared}");
         assert!(!shared.contains("Isolate"), "{shared}");
+    }
+
+    #[test]
+    fn isolation_decides_which_folder_a_snap_agy_is_judged_in() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("Projects/app");
+        let worktrees = home.path().join(".local/share/pantheon/worktrees");
+        std::fs::create_dir_all(&project).unwrap();
+        let snap = Some(Path::new("/snap/bin/agy"));
+        let home_dir = Some(home.path());
+
+        // A readable project, and worktrees kept where the snap cannot read:
+        // fine in the project, refused once the session would be isolated.
+        assert_eq!(
+            refusal_where_it_runs(snap, home_dir, &project, &worktrees, false),
+            None
+        );
+        let isolated = refusal_where_it_runs(snap, home_dir, &project, &worktrees, true)
+            .expect("the worktree folder is what an isolated session is judged by");
+        assert!(isolated.contains("Turn off Isolate"), "{isolated}");
+        assert!(
+            isolated.contains(&*worktrees.to_string_lossy()),
+            "{isolated}"
+        );
+
+        // The other way round: the project is what cannot be read, and it is
+        // the project that is named, whatever the worktree folder is.
+        let hidden_project = home.path().join(".config/app");
+        let readable_worktrees = home.path().join("worktrees");
+        let refused =
+            refusal_where_it_runs(snap, home_dir, &hidden_project, &readable_worktrees, false)
+                .expect("a hidden project is refused");
+        assert!(
+            refused.contains(&*hidden_project.to_string_lossy()),
+            "{refused}"
+        );
+        assert_eq!(
+            refusal_where_it_runs(snap, home_dir, &hidden_project, &readable_worktrees, true),
+            None
+        );
     }
 
     #[test]
