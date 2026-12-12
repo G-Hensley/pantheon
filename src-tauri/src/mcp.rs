@@ -3816,9 +3816,8 @@ impl Shared {
         let now = Self::now_ms();
 
         // Captured before the mutation, so there is something to drain
-        // afterwards if this retarget moves work off it. A reviewer
-        // reassignment types nothing into any terminal, so it never frees a
-        // pane and this stays `None` for that branch.
+        // afterwards if this retarget moves work off it. `None` for a
+        // reviewer reassignment, which frees the previous reviewer instead.
         let previous_target = if retargeting {
             self.tasks
                 .lock()
@@ -3839,7 +3838,12 @@ impl Shared {
             return Err(ReassignError::Halted);
         }
 
+        let mut previous_reviewer = None;
         let task = self.mutate_and_journal(|tasks| {
+            previous_reviewer = tasks
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.reviewer.clone());
             match reassign_pending(tasks, id, caller, new_target, new_reviewer, &live, now) {
                 Ok(t) => (Ok(t.clone()), vec![t]),
                 Err(e) => (Err(e), Vec::new()),
@@ -3854,6 +3858,11 @@ impl Shared {
             drop(delivery_gate);
             if task.status == "in_review" && !task.notice_delivered {
                 self.drain_pane(&task.reviewer);
+            }
+            // The previous reviewer no longer owes this review, so whatever
+            // was waiting behind it can be delivered now.
+            if let Some(previous) = previous_reviewer.filter(|r| r != &task.reviewer) {
+                self.drain_pane(&previous);
             }
             return Ok((task, true));
         }
@@ -12019,6 +12028,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reassigning_a_review_delivers_the_old_reviewers_queued_task() {
+        use crate::tests::RecordingPane;
+        let (shared, _dir) = shared_for_test();
+        let previous = RecordingPane::new(&shared.engine, "sess-6", "codex");
+        let _next = RecordingPane::new(&shared.engine, "sess-3", "claude");
+        for id in ["sess-6", "sess-3"] {
+            shared.connected.lock().unwrap().insert(id.into());
+        }
+        let mut review = task_at("review", "in_review", 10);
+        review.reviewer = "sess-6".into();
+        review.notice_delivered = true;
+        let mut queued = task_at("waiting", STATUS_QUEUED, 20);
+        queued.target = "sess-6".into();
+        shared.tasks.lock().unwrap().extend([review, queued]);
+
+        shared
+            .reassign_task("sess-1", "review", None, Some("sess-3"))
+            .unwrap();
+
+        let snapshot = shared.tasks_snapshot();
+        let waiting = snapshot.iter().find(|t| t.id == "waiting").unwrap();
+        assert_eq!(waiting.status, "pending");
+        assert!(String::from_utf8_lossy(&previous.bytes.lock().unwrap()).contains("waiting"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reassigning_an_interrupted_review_to_the_same_reviewer_delivers_only_its_notice() {
+        use crate::tests::RecordingPane;
+        let (shared, _dir) = shared_for_test();
+        let pane = RecordingPane::new(&shared.engine, "sess-3", "codex");
+        shared.connected.lock().unwrap().insert("sess-3".into());
+        let mut review = task_at("review", "in_review", 10);
+        review.reviewer = "sess-3".into();
+        super::recover_pane_tasks_on_load(std::slice::from_mut(&mut review), 99);
+        let mut queued = task_at("waiting", STATUS_QUEUED, 20);
+        queued.target = "sess-3".into();
+        shared.tasks.lock().unwrap().extend([review, queued]);
+
+        shared
+            .reassign_task("sess-1", "review", None, Some("sess-3"))
+            .unwrap();
+
+        let snapshot = shared.tasks_snapshot();
+        let waiting = snapshot.iter().find(|t| t.id == "waiting").unwrap();
+        assert_eq!(waiting.status, STATUS_QUEUED);
+        let typed = String::from_utf8_lossy(&pane.bytes.lock().unwrap()).into_owned();
+        assert_eq!(typed.matches("Review task review").count(), 1);
+        assert!(!typed.contains("task_id waiting"));
     }
 
     #[tokio::test]
