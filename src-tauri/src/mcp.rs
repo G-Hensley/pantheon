@@ -5155,12 +5155,12 @@ fn render_task(t: &Task) -> String {
     };
     if t.result.is_empty() {
         format!(
-            "[{status}]{sign_off} ({execution}) {} â†’ {}{findings}{asked}{reviewer_gone}{recovery}",
+            "[{status}]{sign_off} ({execution}) {} -> {}{findings}{asked}{reviewer_gone}{recovery}",
             t.target, t.task
         )
     } else {
         format!(
-            "[{status}]{sign_off} ({execution}) {} â†’ {}\n{}{findings}{asked}{reviewer_gone}{recovery}",
+            "[{status}]{sign_off} ({execution}) {} -> {}\n{}{findings}{asked}{reviewer_gone}{recovery}",
             t.target, t.task, t.result
         )
     }
@@ -5271,9 +5271,9 @@ fn render_task_summary(t: &Task) -> String {
         render_execution(t)
     );
     if t.status == "done" {
-        format!("[done] {} â†’ {}\n{}", t.target, brief, t.result)
+        format!("[done] {} -> {}\n{}", t.target, brief, t.result)
     } else {
-        format!("[{}] {} â†’ {}", status_tag(t), t.target, brief)
+        format!("[{}] {} -> {}", status_tag(t), t.target, brief)
     }
 }
 
@@ -6058,7 +6058,7 @@ impl BrainHandler {
         };
         for t in &shown {
             out.push_str(&format!(
-                "\n## {} â†’ {}\n{}\n",
+                "\n## {} -> {}\n{}\n",
                 t.id,
                 t.target,
                 render_task_summary(t)
@@ -7622,6 +7622,53 @@ mod tests {
             render_task(&t).contains(&long_brief),
             "single lookup stays full"
         );
+    }
+
+    #[test]
+    fn task_renderers_use_ascii_separator_not_garbled_utf8() {
+        // Issue #145: format strings contained a garbled UTF-8 sequence
+        // instead of a readable separator. This test ensures the
+        // ASCII '->' separator is used in both renderers and in the
+        // get_task_result listing header.
+        let pending = task_at("t1", "pending", 0);
+        let done = task_at("t2", "done", 0);
+        let mut done_with_result = done.clone();
+        done_with_result.result = "completed".into();
+
+        for t in [&pending, &done, &done_with_result] {
+            let summary = render_task_summary(t);
+            assert!(
+                summary.contains(" -> "),
+                "render_task_summary must use ASCII '->' separator: {summary}"
+            );
+
+            let full = render_task(t);
+            assert!(
+                full.contains(" -> "),
+                "render_task must use ASCII '->' separator: {full}"
+            );
+        }
+
+        // The listing header is built by the tool itself, so call the tool.
+        let (shared, _dir) = shared_for_test();
+        shared
+            .tasks
+            .lock()
+            .unwrap()
+            .extend([pending, done_with_result]);
+        let listing = BrainHandler::bound_to(shared, "sess-1".into()).get_task_result(Parameters(
+            super::TaskQuery {
+                task_id: String::new(),
+                include_all: true,
+                status: String::new(),
+            },
+        ));
+        for header in ["\n## t1 -> sess-2\n", "\n## t2 -> sess-2\n"] {
+            assert!(
+                listing.contains(header),
+                "get_task_result header must use ASCII '->' separator: {listing}"
+            );
+        }
     }
 
     #[test]
