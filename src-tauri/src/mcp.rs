@@ -1428,6 +1428,10 @@ pub struct Shared {
     /// prior incarnation of the same pane id cannot mark the new one ready.
     connected: Mutex<HashSet<String>>,
     pane_contact: Mutex<HashMap<String, Instant>>,
+    /// Task id to the last quiet warning `wait_for_tasks` returned early for,
+    /// so one quiet pane cannot turn every later wait into an immediate return. Not
+    /// journaled: after a restart the notice is simply given once more.
+    attention_notices: Mutex<HashMap<String, crate::fleet::Notice>>,
     /// Global kill-switch for all dispatch.
     halted: Mutex<bool>,
     tasks: Mutex<Vec<Task>>,
@@ -2430,6 +2434,25 @@ impl Shared {
                 )
             })
             .collect()
+    }
+
+    /// Whether these observations should end a wait now: any that is not an
+    /// already reported quiet period. When one should, all are recorded, because
+    /// the reply names them all.
+    fn take_new_attention(&self, attention: &[crate::fleet::TaskActivity]) -> bool {
+        let now = Self::now_ms();
+        let mut notices = self.attention_notices.lock().unwrap();
+        let new = attention.iter().any(|a| {
+            !notices
+                .get(&a.task_id)
+                .is_some_and(|notice| notice.covers(a, now))
+        });
+        if new {
+            for a in attention {
+                notices.insert(a.task_id.clone(), crate::fleet::Notice::of(a, now));
+            }
+        }
+        new
     }
 
     /// The capacity as the task list stands right now. A plain read: it does
@@ -5260,8 +5283,25 @@ fn still_open(tasks: &[Task], wanted: &[String]) -> Vec<String> {
 fn render_open_task_summaries(mine: &[Task], open: &[String]) -> Vec<String> {
     open.iter()
         .filter_map(|id| mine.iter().find(|t| &t.id == id))
-        .map(render_task_summary)
+        .map(|t| format!("{} {}", t.id, render_task_summary(t)))
         .collect()
+}
+
+/// The quiet, interrupted and reviewer-unavailable observations of a wait.
+fn render_attention(attention: &[crate::fleet::TaskActivity]) -> String {
+    format!(
+        "Attention: {} task(s) need inspection or reassignment.\n{}\n\
+         These tasks remain open. Silence does not establish completion, failure, \
+         or an approval wait. Inspect the named pane before prompting it; do not \
+         automatically type into a possible approval dialog. Use get_task_result \
+         for stored results and questions.",
+        attention.len(),
+        attention
+            .iter()
+            .map(crate::fleet::describe)
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
 }
 
 fn render_task_summary(t: &Task) -> String {
@@ -6075,7 +6115,7 @@ impl BrainHandler {
     }
 
     #[tool(
-        description = "Block until work you dispatched finishes, then return its results. This is the companion to dispatch: dispatch every independent slice first, then call this once with all their task_ids, and they run in parallel while you wait in a single call instead of polling. Reach for it whenever you would otherwise do a piece of work yourself because you needed the answer before continuing: waiting costs you nothing that doing it yourself would not have cost, and the other panes work at the same time. Leave task_ids empty to wait on everything you have dispatched that is still open. Returns as soon as they are all finished, at the timeout with a note of what is still running, or within about 45-55 seconds either way: this host's own MCP transport does not reliably survive a longer single call, so a wait this size is one call in a short series, not the whole wait. A timeout is not a failure and does NOT cancel anything: the agents keep working and their results are still accepted afterwards, so simply call this again with the same task_ids to keep waiting. A task whose pane dies while you wait comes back as abandoned rather than holding the wait open. A task with five minutes of no observed activity returns an attention notice without resolving it; silence does not prove failure or an approval wait."
+        description = "Block until work you dispatched finishes, then return its results. This is the companion to dispatch: dispatch every independent slice first, then call this once with all their task_ids, and they run in parallel while you wait in a single call instead of polling. Reach for it whenever you would otherwise do a piece of work yourself because you needed the answer before continuing: waiting costs you nothing that doing it yourself would not have cost, and the other panes work at the same time. Leave task_ids empty to wait on everything you have dispatched that is still open. Returns as soon as they are all finished, at the timeout with a note of what is still running, or within about 45-55 seconds either way: this host's own MCP transport does not reliably survive a longer single call, so a wait this size is one call in a short series, not the whole wait. A timeout is not a failure and does NOT cancel anything: the agents keep working and their results are still accepted afterwards, so simply call this again with the same task_ids to keep waiting. A task whose pane dies while you wait comes back as abandoned rather than holding the wait open. A task with five minutes of no observed activity returns an attention notice without resolving it. That notice ends one wait early; later calls block on the open tasks as usual and repeat it when they time out, unless the task showed activity and went quiet again. Silence does not prove failure or an approval wait."
     )]
     async fn wait_for_tasks(&self, Parameters(p): Parameters<WaitArgs>) -> String {
         let me = self.author();
@@ -6172,23 +6212,15 @@ impl BrainHandler {
                         )
                 })
                 .collect();
-            if !attention.is_empty() {
+            let open = still_open(&mine, &wanted);
+            if self.shared.take_new_attention(&attention) {
                 return format!(
-                    "Attention: {} task(s) need inspection or reassignment.\n{}\n\
-                     These tasks remain open. Silence does not establish completion, failure, \
-                     or an approval wait. Inspect the named pane before prompting it; do not \
-                     automatically type into a possible approval dialog. Use get_task_result \
-                     for stored results and questions.",
-                    attention.len(),
-                    attention
-                        .iter()
-                        .map(crate::fleet::describe)
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    "{}\n\nStill open:\n{}",
+                    render_attention(&attention),
+                    render_open_task_summaries(&mine, &open).join("\n")
                 );
             }
 
-            let open = still_open(&mine, &wanted);
             if open.is_empty() {
                 let finished: Vec<Task> = mine
                     .into_iter()
@@ -6219,6 +6251,9 @@ impl BrainHandler {
                     open.len(),
                     summaries.join("\n")
                 );
+                if !attention.is_empty() {
+                    out.push_str(&format!("\n{}\n", render_attention(&attention)));
+                }
                 let done: Vec<Task> = mine
                     .into_iter()
                     .filter(|t| wanted.contains(&t.id) && !is_open(&t.status))
@@ -6589,6 +6624,7 @@ pub fn start(
         conductor: Mutex::new(None),
         connected: Mutex::new(HashSet::new()),
         pane_contact: Mutex::new(HashMap::new()),
+        attention_notices: Default::default(),
         halted: Mutex::new(false),
         tasks: Mutex::new(brain.tasks),
         delivery: RwLock::new(()),
@@ -7711,6 +7747,7 @@ mod tests {
             conductor: Mutex::new(Some("sess-1".to_string())),
             connected: Mutex::new(HashSet::new()),
             pane_contact: Mutex::new(HashMap::new()),
+            attention_notices: Default::default(),
             halted: Mutex::new(false),
             tasks: Mutex::new(Vec::new()),
             delivery: RwLock::new(()),
@@ -9998,7 +10035,7 @@ mod tests {
 
         assert_eq!(summaries.len(), 1);
         assert!(
-            summaries[0].starts_with("[in_review, reviewer gone]"),
+            summaries[0].starts_with("t1 [in_review, reviewer gone]"),
             "{}",
             summaries[0]
         );
@@ -10011,8 +10048,8 @@ mod tests {
         let summaries = render_open_task_summaries(&mine, &["t2".to_string(), "t1".to_string()]);
 
         assert_eq!(summaries.len(), 2);
-        assert!(summaries[0].starts_with("[overdue]"), "{}", summaries[0]);
-        assert!(summaries[1].starts_with("[pending]"), "{}", summaries[1]);
+        assert!(summaries[0].starts_with("t2 [overdue]"), "{}", summaries[0]);
+        assert!(summaries[1].starts_with("t1 [pending]"), "{}", summaries[1]);
     }
 
     // ---- cancel_pending ----
@@ -12042,6 +12079,14 @@ mod tests {
             "{response}"
         );
         assert!(!response.contains("agents are still working"));
+        // Recovery needs the conductor, so it is not suppressed like quiet.
+        let repeat = handler
+            .wait_for_tasks(Parameters(super::WaitArgs {
+                task_ids: "review".into(),
+                timeout_seconds: 1,
+            }))
+            .await;
+        assert!(repeat.starts_with("Attention:"), "{repeat}");
         assert_eq!(shared.tasks_snapshot()[0].result, "retained submission");
     }
 
@@ -12065,6 +12110,14 @@ mod tests {
             response.contains("reviewer sess-3 unavailable; reassign review"),
             "{response}"
         );
+        // Recovery needs the conductor, so it is not suppressed like quiet.
+        let repeat = handler
+            .wait_for_tasks(Parameters(super::WaitArgs {
+                task_ids: "review".into(),
+                timeout_seconds: 1,
+            }))
+            .await;
+        assert!(repeat.starts_with("Attention:"), "{repeat}");
         let snapshot = shared.tasks_snapshot();
         assert_eq!(snapshot[0].status, "in_review");
         assert_eq!(snapshot[0].result, "submitted work");
@@ -12188,6 +12241,92 @@ mod tests {
             shared.task_activity_snapshot(&shared.tasks_snapshot())[0].state,
             "pending"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reported_quiet_task_does_not_end_later_waits_early() {
+        let (shared, _dir) = shared_for_test();
+        let _quiet = crate::tests::RecordingPane::new(&shared.engine, "sess-2", "codex");
+        let _busy = crate::tests::RecordingPane::new(&shared.engine, "sess-3", "claude");
+        let quiet_ms = crate::fleet::QUIET_WARNING_MS + 1000;
+        {
+            let mut ages = shared.engine.test_output_ages.lock().unwrap();
+            ages.insert("sess-2".into(), quiet_ms);
+            ages.insert("sess-3".into(), 0);
+        }
+        let old = Shared::now_ms() - quiet_ms;
+        let mut busy = task_at("busy", "pending", old);
+        busy.target = "sess-3".into();
+        shared
+            .tasks
+            .lock()
+            .unwrap()
+            .extend([task_at("quiet", "pending", old), busy]);
+        let handler = BrainHandler::bound_to(shared.clone(), "sess-1".into());
+        let wait = || {
+            handler.wait_for_tasks(Parameters(super::WaitArgs {
+                task_ids: String::new(),
+                timeout_seconds: 1,
+            }))
+        };
+
+        let first = wait().await;
+        assert!(first.starts_with("Attention:"), "{first}");
+        assert!(first.contains("task quiet on sess-2"), "{first}");
+        assert!(first.contains("busy [pending]"), "{first}");
+
+        let started = std::time::Instant::now();
+        let second = wait().await;
+        assert!(started.elapsed() >= Duration::from_secs(1), "{second}");
+        assert!(second.starts_with("Timed out with 2 of 2"), "{second}");
+        assert!(second.contains("quiet [pending]"), "{second}");
+        assert!(second.contains("busy [pending]"), "{second}");
+        assert!(second.contains("task quiet on sess-2"), "{second}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn another_task_finishing_does_not_end_a_wait_on_a_reported_quiet_task() {
+        let (shared, _dir) = shared_for_test();
+        let _quiet = crate::tests::RecordingPane::new(&shared.engine, "sess-2", "codex");
+        let _busy = crate::tests::RecordingPane::new(&shared.engine, "sess-3", "claude");
+        let quiet_ms = crate::fleet::QUIET_WARNING_MS + 1000;
+        {
+            let mut ages = shared.engine.test_output_ages.lock().unwrap();
+            ages.insert("sess-2".into(), quiet_ms);
+            ages.insert("sess-3".into(), 0);
+        }
+        let old = Shared::now_ms() - quiet_ms;
+        let mut busy = task_at("busy", "pending", old);
+        busy.target = "sess-3".into();
+        shared
+            .tasks
+            .lock()
+            .unwrap()
+            .extend([task_at("quiet", "pending", old), busy]);
+        let handler = BrainHandler::bound_to(shared.clone(), "sess-1".into());
+        let wait = || {
+            handler.wait_for_tasks(Parameters(super::WaitArgs {
+                task_ids: "quiet busy".into(),
+                timeout_seconds: 1,
+            }))
+        };
+        let first = wait().await;
+        assert!(first.starts_with("Attention:"), "{first}");
+
+        {
+            let mut tasks = shared.tasks.lock().unwrap();
+            let busy = tasks.iter_mut().find(|t| t.id == "busy").unwrap();
+            busy.status = "done".into();
+            busy.result = "parser checked".into();
+        }
+        let started = std::time::Instant::now();
+        let second = wait().await;
+        assert!(started.elapsed() >= Duration::from_secs(1), "{second}");
+        assert!(second.starts_with("Timed out with 1 of 2"), "{second}");
+        assert!(second.contains("quiet [pending]"), "{second}");
+        assert!(second.contains("parser checked"), "{second}");
     }
 
     // ---- review_request_notice / rework_notice: delivered message shape ----

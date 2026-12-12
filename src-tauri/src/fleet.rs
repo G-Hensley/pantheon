@@ -14,6 +14,34 @@ pub struct TaskActivity {
     pub waiting_on: Option<String>,
 }
 
+/// The quiet warning `wait_for_tasks` last returned early for.
+#[derive(Clone, Debug)]
+pub(crate) struct Notice {
+    actor: String,
+    at_ms: u64,
+}
+
+impl Notice {
+    pub(crate) fn of(observation: &TaskActivity, now_ms: u64) -> Self {
+        Self {
+            actor: observation.actor.clone(),
+            at_ms: now_ms,
+        }
+    }
+
+    /// Whether `observation` is the quiet period already reported. A new actor
+    /// is news, and so is a quiet period that began after the notice: the actor
+    /// was active in between and has gone quiet again. Other attention states
+    /// are never covered: they need the conductor to act, so they repeat.
+    pub(crate) fn covers(&self, observation: &TaskActivity, now_ms: u64) -> bool {
+        observation.state == "quiet"
+            && self.actor == observation.actor
+            && observation
+                .quiet_ms
+                .is_some_and(|quiet| now_ms.saturating_sub(quiet) <= self.at_ms)
+    }
+}
+
 pub(crate) fn actor(task: &Task) -> &str {
     if task.status == "in_review" {
         &task.reviewer
@@ -167,6 +195,25 @@ mod tests {
             describe(&observe(&t, None, None, t.ts_ms + quiet_ms)),
             "task task-1: pending"
         );
+    }
+
+    #[test]
+    fn a_notice_covers_only_the_episode_it_reported() {
+        let t = task("pending");
+        let now = 10 * QUIET_WARNING_MS;
+        let quiet = observe(&t, Some(QUIET_WARNING_MS), None, now);
+        let notice = Notice::of(&quiet, now);
+        // The same silence, observed later, has only grown.
+        let later = now + 60_000;
+        let grown = observe(&t, Some(QUIET_WARNING_MS + 60_000), None, later);
+        assert!(notice.covers(&grown, later));
+        // Activity after the notice, then another full quiet period.
+        let again = now + 2 * QUIET_WARNING_MS;
+        let renewed = observe(&t, Some(QUIET_WARNING_MS), None, again);
+        assert!(!notice.covers(&renewed, again));
+        let mut moved = t.clone();
+        moved.target = "other".into();
+        assert!(!notice.covers(&observe(&moved, Some(QUIET_WARNING_MS), None, now), now));
     }
 
     #[test]
