@@ -10512,6 +10512,36 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_retarget_overtaken_while_waiting_for_the_pane_types_nothing() {
+        for overtaken_by in ["a result", "another retarget"] {
+            let (shared, _dir, old, id) = dispatched_to_recording_pane("codex");
+            let new = crate::tests::RecordingPane::new(&shared.engine, "sess-3", "codex");
+            let weak = Arc::downgrade(&shared);
+            let task_id = id.clone();
+            shared.set_test_seam(move |label| {
+                if label != "reassign_before_pane_lock" {
+                    return;
+                }
+                let shared = weak.upgrade().unwrap();
+                if overtaken_by == "a result" {
+                    shared.finish_task("sess-3", &task_id, "done").unwrap();
+                } else {
+                    shared.tasks.lock().unwrap()[0].target = "sess-4".into();
+                }
+            });
+
+            let (_, delivered) = shared
+                .reassign_task("sess-1", &id, Some("sess-3"), None)
+                .unwrap();
+
+            assert!(!delivered, "{overtaken_by}");
+            assert!(old.bytes.lock().unwrap().is_empty(), "{overtaken_by}");
+            assert!(new.bytes.lock().unwrap().is_empty(), "{overtaken_by}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn completion_cannot_land_between_the_redelivery_check_and_its_write() {
         let (shared, _dir, pane, id) = dispatched_to_recording_pane("codex");
         let weak = Arc::downgrade(&shared);
