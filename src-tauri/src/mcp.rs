@@ -2437,8 +2437,9 @@ impl Shared {
     }
 
     /// Whether these observations should end a wait now: any that is not an
-    /// already reported quiet period. When one should, all are recorded, because
-    /// the reply names them all.
+    /// already reported quiet period. When one should, the quiet ones are
+    /// recorded, because the reply names them all. Other states are not: once
+    /// cleared, the same actor's first quiet warning must still end a wait.
     fn take_new_attention(&self, attention: &[crate::fleet::TaskActivity]) -> bool {
         let now = Self::now_ms();
         let mut notices = self.attention_notices.lock().unwrap();
@@ -2448,7 +2449,7 @@ impl Shared {
                 .is_some_and(|notice| notice.covers(a, now))
         });
         if new {
-            for a in attention {
+            for a in attention.iter().filter(|a| a.state == "quiet") {
                 notices.insert(a.task_id.clone(), crate::fleet::Notice::of(a, now));
             }
         }
@@ -12327,6 +12328,40 @@ mod tests {
         assert!(second.starts_with("Timed out with 1 of 2"), "{second}");
         assert!(second.contains("quiet [pending]"), "{second}");
         assert!(second.contains("parser checked"), "{second}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_recovery_notice_does_not_cover_a_later_quiet_warning() {
+        let (shared, _dir) = shared_for_test();
+        let _reviewer = crate::tests::RecordingPane::new(&shared.engine, "sess-3", "claude");
+        let quiet_ms = crate::fleet::QUIET_WARNING_MS + 1000;
+        shared
+            .engine
+            .test_output_ages
+            .lock()
+            .unwrap()
+            .insert("sess-3".into(), quiet_ms);
+        let mut task = task_at("review", "in_review", Shared::now_ms() - quiet_ms);
+        task.reviewer = "sess-3".into();
+        task.recovery_reason = "App restarted".into();
+        shared.tasks.lock().unwrap().push(task);
+        let handler = BrainHandler::bound_to(shared.clone(), "sess-1".into());
+        let wait = || {
+            handler.wait_for_tasks(Parameters(super::WaitArgs {
+                task_ids: "review".into(),
+                timeout_seconds: 1,
+            }))
+        };
+        let first = wait().await;
+        assert!(first.contains("assignment interrupted"), "{first}");
+
+        // Reassigning the review to the same reviewer keeps the task clock, so
+        // the silence now reported began before the recovery notice.
+        shared.tasks.lock().unwrap()[0].recovery_reason.clear();
+        let second = wait().await;
+        assert!(second.starts_with("Attention:"), "{second}");
+        assert!(second.contains("no observed activity"), "{second}");
     }
 
     // ---- review_request_notice / rework_notice: delivered message shape ----
