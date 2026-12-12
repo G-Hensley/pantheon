@@ -3365,6 +3365,10 @@ impl Shared {
         result: &str,
         from_exit: bool,
     ) -> Result<Task, TaskAccessError> {
+        // Held only across the ledger write, and released before the drains
+        // below take it. A headless exit never races a pane write.
+        let pane_lock = (!from_exit).then(|| self.pane_delivery_lock(caller));
+        let pane_gate = pane_lock.as_ref().map(|lock| lock.lock().unwrap());
         let task = self.mutate_task_and_journal(id, |tasks| {
             if from_exit && self.headless_reported.lock().unwrap().contains(id) {
                 return Err(TaskAccessError::NotPending);
@@ -3378,6 +3382,7 @@ impl Shared {
             }
             result
         })?;
+        drop(pane_gate);
         self.app.emit("conductor-changed");
         self.drain_pane(caller);
         if task.status == "in_review" {
@@ -3813,6 +3818,35 @@ impl Shared {
                 }
             }
         }
+        // Naming a pane task's own target again pastes its brief a second
+        // time. What is on that screen is unknown, so this path sends no Enter
+        // and never leaves the brief queued for a drain that would.
+        let redelivery = new_reviewer.is_none()
+            && new_target.is_some_and(|target| {
+                let tasks = self.tasks.lock().unwrap();
+                let Some(task) = tasks.iter().find(|t| t.id == id) else {
+                    return false;
+                };
+                is_redelivery(task, target)
+            });
+        if redelivery {
+            let target = new_target.unwrap_or_default();
+            if !self
+                .engine
+                .program_of(target)
+                .is_some_and(|program| crate::pane_input::is_codex(&program))
+            {
+                return Err(ReassignError::RedeliveryUnsupported);
+            }
+            // A notice the pane has not been shown is waiting behind this
+            // task, the same rule `next_delivery_for` applies.
+            let busy = self.tasks.lock().unwrap().iter().any(|t| {
+                t.id != id && occupies_pane(t, target) && !undelivered_notice_for(t, target)
+            }) || self.headless_busy(target);
+            if busy {
+                return Err(ReassignError::RedeliveryBusy);
+            }
+        }
         let now = Self::now_ms();
 
         // Captured before the mutation, so there is something to drain
@@ -3839,7 +3873,18 @@ impl Shared {
             return Err(ReassignError::Halted);
         }
 
+        self.hit_test_seam("reassign_before_mutation");
         let task = self.mutate_and_journal(|tasks| {
+            // `redelivery` was decided above. A task that only now looks like
+            // one was promoted since, and its brief is already on the way.
+            let promoted = !redelivery
+                && new_reviewer.is_none()
+                && new_target.is_some_and(|target| {
+                    tasks.iter().any(|t| t.id == id && is_redelivery(t, target))
+                });
+            if promoted {
+                return (Err(ReassignError::SameTarget), Vec::new());
+            }
             match reassign_pending(tasks, id, caller, new_target, new_reviewer, &live, now) {
                 Ok(t) => (Ok(t.clone()), vec![t]),
                 Err(e) => (Err(e), Vec::new()),
@@ -3864,8 +3909,36 @@ impl Shared {
         // can hold it at once, so without this too, the occupancy read
         // below and whichever branch acts on it could interleave with one
         // of those on the same pane. See `pane_delivery`.
+        self.hit_test_seam("reassign_before_pane_lock");
         let pane_lock = self.pane_delivery_lock(&task.target);
         let pane_gate = pane_lock.lock().unwrap();
+
+        // The mutation above is a snapshot by now. A result can have been
+        // stored while this waited for the pane; `finish_task` takes the same
+        // lock, so whatever this reads holds until the write is done.
+        let current = self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == task.id)
+            .cloned();
+        if let Some(current) = current.filter(|t| t.status != "pending" || t.target != task.target)
+        {
+            drop(pane_gate);
+            drop(delivery_gate);
+            return Ok((current, false));
+        }
+        if redelivery {
+            self.hit_test_seam("reassign_before_write");
+            let prompt = dispatch_prompt(&task.from, &task.id, &task.task);
+            let pasted = self.engine.paste_to(&task.target, &prompt);
+            drop(pane_gate);
+            drop(delivery_gate);
+            // A failed paste leaves the task as it was: still pending, on the
+            // pane that may well be working on it.
+            return Ok((task, pasted));
+        }
 
         // Occupancy of the NEW target, checked while still under both gates
         // so nothing else can change what "occupied" means between this
@@ -4874,6 +4947,10 @@ enum ReassignError {
     /// did not ask for, and naming neither leaves nothing to do.
     AmbiguousChange,
     SameTarget,
+    /// Same-target redelivery on a pane that is not Codex.
+    RedeliveryUnsupported,
+    /// Same-target redelivery while other work holds the pane.
+    RedeliveryBusy,
     SameReviewer,
     /// `target` would revive an abandoned task while `MAX_IN_FLIGHT` tasks
     /// are already queued or running; carries that count. Retargeting a task
@@ -4893,6 +4970,17 @@ enum ReassignError {
     /// work, the same self-certification `ReviewerIsTarget` already refuses
     /// from the other direction.
     TargetIsReviewer,
+}
+
+/// Whether naming `target` asks for this task's brief to be pasted into the
+/// pane that already holds it, for a delivery that pane never read (#148).
+/// Only the conductor asks for it; nothing retries on its own. A queued task
+/// has not been typed yet, an abandoned one has no process left to read it,
+/// and an interrupted assignment has its own recovery.
+fn is_redelivery(t: &Task, target: &str) -> bool {
+    target == t.target
+        && matches!(t.status.as_str(), "pending" | "overdue")
+        && t.recovery_reason.is_empty()
 }
 
 /// Retarget a pending, overdue, abandoned, or queued task, or hand an
@@ -4935,7 +5023,8 @@ fn reassign_pending(
         ) {
             return Err(ReassignError::NotOpenForRetarget);
         }
-        if target == t.target && t.recovery_reason.is_empty() {
+        let redelivery = is_redelivery(t, target);
+        if target == t.target && !redelivery && t.recovery_reason.is_empty() {
             return Err(ReassignError::SameTarget);
         }
         if target == t.reviewer {
@@ -4947,10 +5036,12 @@ fn reassign_pending(
         if t.status == STATUS_ABANDONED && in_flight >= MAX_IN_FLIGHT {
             return Err(ReassignError::CapacityFull(in_flight));
         }
-        append_note(
-            t,
-            &format!("[reassigned by conductor: target {} -> {target}]", t.target),
-        );
+        let note = if redelivery {
+            format!("[redelivered by conductor to {target}]")
+        } else {
+            format!("[reassigned by conductor: target {} -> {target}]", t.target)
+        };
+        append_note(t, &note);
         if caller != t.from {
             append_note(
                 t,
@@ -5475,8 +5566,9 @@ pub struct ReassignArgs {
     /// The task_id to reassign.
     pub task_id: String,
     /// New target for a pending or overdue task: redelivers the same brief to
-    /// this live session and resets its dispatch clock. Leave empty when you
-    /// are reassigning a reviewer instead.
+    /// this live session and resets its dispatch clock. Naming the current
+    /// target pastes the brief into a Codex pane again, without Enter. Leave empty when you are
+    /// reassigning a reviewer instead.
     #[serde(default)]
     pub target: String,
     /// New reviewer for an in_review or rework task. Leave empty when you are
@@ -5905,7 +5997,7 @@ impl BrainHandler {
     }
 
     #[tool(
-        description = "Conductor only: move a task off a target or reviewer that is stuck or gone, rather than leaving it stranded. Set target to redeliver a pending, overdue, queued, or already-abandoned task to a different live session: this resets its dispatch clock, the same as a fresh dispatch, and either types the brief into the new target's terminal or, if that pane is occupied, queues it there instead. Refused while dispatch is halted (Stop) for the same reason dispatch itself is. Set reviewer to hand an in_review or rework task to a different live reviewer instead, preserving the submitted result. An interrupted review sends a fresh review notice through the normal queue after explicit reassignment. Set exactly one of the two, never both: which field a task accepts depends on its current status, and get_task_result will say which. Refuses a target or reviewer that is not live, that is the same as what is already there unless its assignment was interrupted by restart, or that would let one session both do the work and sign off on it, naming why."
+        description = "Conductor only: move a task off a target or reviewer that is stuck or gone, rather than leaving it stranded. Set target to redeliver a pending, overdue, queued, or already-abandoned task to a different live session: this resets its dispatch clock, the same as a fresh dispatch, and either types the brief into the new target's terminal or, if that pane is occupied, queues it there instead. Refused while dispatch is halted (Stop) for the same reason dispatch itself is. If a Codex pane was reported delivered but shows no sign of having read the brief, set target to that same session to paste a pending or overdue task's brief into it again. No Enter is sent, because a menu or approval prompt may be on screen: ask the human to check the pane and press Enter. Do this only on evidence the brief was lost. Refused for other CLIs, and while other work holds the pane. Set reviewer to hand an in_review or rework task to a different live reviewer instead, preserving the submitted result. An interrupted review sends a fresh review notice through the normal queue after explicit reassignment. Set exactly one of the two, never both: which field a task accepts depends on its current status, and get_task_result will say which. Refuses a target or reviewer that is not live, that is the same as what is already there (except a pending or overdue task's target, and an assignment interrupted by restart), or that would let one session both do the work and sign off on it, naming why."
     )]
     fn reassign_task(&self, Parameters(p): Parameters<ReassignArgs>) -> String {
         let target = (!p.target.is_empty()).then_some(p.target.as_str());
@@ -5913,7 +6005,18 @@ impl BrainHandler {
         if let Err(refusal) = self.require_conductor() {
             return refusal;
         }
+        let redelivery = reviewer.is_none()
+            && target.is_some_and(|target| {
+                let tasks = self.shared.tasks.lock().unwrap();
+                tasks
+                    .iter()
+                    .any(|t| t.id == p.task_id && is_redelivery(t, target))
+            });
         match self.shared.reassign_task(&self.author(), &p.task_id, target, reviewer) {
+            Ok((task, true)) if redelivery => format!(
+                "Task '{}' pasted into {}'s input box and NOT submitted. Ask the human to check that the pane shows its input box, holding the brief once, and press Enter.",
+                task.id, task.target
+            ),
             Ok((task, delivered)) if target.is_some() && delivered => format!(
                 "Task '{}' reassigned to {}: redelivered and reset to pending.",
                 task.id, task.target
@@ -5927,6 +6030,8 @@ impl BrainHandler {
                 task.id, task.reviewer
             ),
             Err(ReassignError::Oversized(reason)) => format!("Refused: {reason}"),
+            Err(ReassignError::RedeliveryUnsupported) => "Refused: only a Codex pane's brief can be pasted again. Another CLI would read the typed characters as keystrokes; have the human check that pane.".to_string(),
+            Err(ReassignError::RedeliveryBusy) => "Refused: other work holds that pane, so the brief would have to queue and be submitted automatically. Nothing changed.".to_string(),
             Err(ReassignError::HeadlessRetarget) => "Refused: cancel the headless task and dispatch a new one to retarget it.".to_string(),
             Err(ReassignError::NotFound) => format!("No task '{}'.", p.task_id),
             Err(ReassignError::CapacityFull(in_flight)) => {
@@ -6411,7 +6516,7 @@ If you ARE the conductor, the rest of the workspace is yours to direct, and usin
 - wait_for_tasks blocks until the ids you name are finished, so you do not have to guess an interval and poll. Dispatch the whole fan-out, then wait on it once. "I will report when it lands" is only true if you actually wait; otherwise nothing brings you back. A single call returns within about 45-55 seconds either way, finished or not: that is one call in a short series, not the whole wait, so a timeout just means call it again with the same ids.
 - Call get_task_result with no task_id to collect every task you dispatched in one call, rather than polling ids one at a time.
 - A task reported as blocked is waiting on YOU, not on the agent. Answer it with answer_question(task_id, answer) and the agent starts moving again. wait_for_tasks returns early when one appears, precisely so you can answer without watching for it.
-- If a target already holds open work, dispatch tells you so rather than silently piling a second brief on top of the first. cancel_task closes any open task with a reason, in bulk if you give it several ids. reassign_task changes a pending or overdue task's target (redelivering the brief) or an in_review/rework task's reviewer, so a stuck or gone session does not leave the work stranded.
+- If a target already holds open work, dispatch tells you so rather than silently piling a second brief on top of the first. cancel_task closes any open task with a reason, in bulk if you give it several ids. reassign_task changes a pending or overdue task's target (redelivering the brief; naming the same target pastes it into that Codex pane again without Enter, for the human to submit) or an in_review/rework task's reviewer, so a stuck or gone session does not leave the work stranded.
 - A dispatched agent cannot see your screen or your context. State the goal, the concrete paths, and what you want reported back.
 - This does not replace your own subagents. Prefer a Pantheon session when you want a different model or a genuinely separate context window; prefer your own subagents for work inside your own.
 - When the workspace lacks a pane your plan needs, call request_session yourself rather than waiting to be told or quietly doing the work alone. Ask when every live pane is busy, overdue or DEAD and independent work is waiting; when the work needs a CLI or model no live pane runs; when you want an independent reviewer on a different CLI and none is free; or when list_sessions shows no other panes at all. Say in reason what the session is for. The human approves each request in the Pantheon window, and at most 3 may await a decision with 10 admitted per app run, so request the panes the plan needs, not one per task. Keep working while a request is pending, and check session_request_status before dispatching to the new pane.
@@ -10242,14 +10347,207 @@ mod tests {
     }
 
     #[test]
-    fn reassign_pending_refuses_the_same_target() {
-        let mut tasks = vec![task_at("t1", "pending", 0)];
-        let live = vec!["sess-2".to_string()];
-        assert_eq!(
-            reassign_pending(&mut tasks, "t1", "sess-1", Some("sess-2"), None, &live, 0)
-                .unwrap_err(),
-            ReassignError::SameTarget
-        );
+    fn reassign_pending_redelivers_a_pending_or_overdue_task_to_its_own_target() {
+        for status in ["pending", "overdue"] {
+            let mut tasks = vec![task_at("t1", status, 1_000)];
+            let live = vec!["sess-2".to_string()];
+
+            let task = reassign_pending(
+                &mut tasks,
+                "t1",
+                "sess-1",
+                Some("sess-2"),
+                None,
+                &live,
+                9_000,
+            )
+            .unwrap();
+
+            assert_eq!(task.target, "sess-2");
+            assert_eq!(task.status, "pending");
+            assert_eq!(task.ts_ms, 9_000);
+            assert!(task.result.contains("redelivered by conductor to sess-2"));
+        }
+    }
+
+    #[test]
+    fn reassign_pending_refuses_the_same_target_when_nothing_was_typed_or_the_pane_is_gone() {
+        for status in [STATUS_QUEUED, STATUS_ABANDONED] {
+            let mut tasks = vec![task_at("t1", status, 0)];
+            let live = vec!["sess-2".to_string()];
+            assert_eq!(
+                reassign_pending(&mut tasks, "t1", "sess-1", Some("sess-2"), None, &live, 0)
+                    .unwrap_err(),
+                ReassignError::SameTarget
+            );
+            assert_eq!(tasks[0].status, status);
+        }
+    }
+
+    /// A brief dispatched into a recording `program` pane, with the dispatch's
+    /// own Enter already seen and the recording cleared, so whatever arrives
+    /// afterwards came from the redelivery.
+    #[cfg(target_os = "linux")]
+    fn dispatched_to_recording_pane(
+        program: &str,
+    ) -> (
+        Arc<Shared>,
+        tempfile::TempDir,
+        crate::tests::RecordingPane,
+        String,
+    ) {
+        let (shared, dir) = shared_for_test();
+        let pane = crate::tests::RecordingPane::new(&shared.engine, "sess-2", program);
+        let sent = shared
+            .dispatch_task("sess-1", "sess-2", "audit the parser", "none")
+            .unwrap();
+        let started = std::time::Instant::now();
+        while pane.bytes.lock().unwrap().last() != Some(&b'\r') {
+            assert!(started.elapsed() < Duration::from_secs(10), "no Enter");
+            thread::sleep(Duration::from_millis(20));
+        }
+        pane.bytes.lock().unwrap().clear();
+        (shared, dir, pane, sent.task_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn redelivery_pastes_the_brief_and_leaves_enter_to_the_operator() {
+        let (shared, _dir, pane, id) = dispatched_to_recording_pane("codex");
+        // A review this pane owes and has not been shown waits behind the
+        // brief; it must not count as the pane being busy.
+        let mut review = task_at("review", "in_review", 0);
+        review.target = "sess-3".into();
+        review.reviewer = "sess-2".into();
+        review.notice_delivered = false;
+        shared.tasks.lock().unwrap().push(review);
+
+        let (task, pasted) = shared
+            .reassign_task("sess-1", &id, Some("sess-2"), None)
+            .unwrap();
+        // A silent pane gets a dispatch's Enter only at the submit ceiling, so
+        // waiting any less than that proves nothing.
+        thread::sleep(Duration::from_millis(crate::SUBMIT_CEILING_MS + 1_500));
+
+        assert!(pasted);
+        assert_eq!(task.status, "pending");
+        let prompt = dispatch_prompt("sess-1", &id, "audit the parser");
+        let wire = crate::pane_input::frame("codex", &prompt);
+        assert_eq!(*pane.bytes.lock().unwrap(), wire.as_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn redelivery_refuses_a_pane_whose_input_is_not_a_bracketed_paste() {
+        let (shared, _dir, pane, id) = dispatched_to_recording_pane("claude");
+
+        let err = shared
+            .reassign_task("sess-1", &id, Some("sess-2"), None)
+            .unwrap_err();
+
+        assert_eq!(err, ReassignError::RedeliveryUnsupported);
+        assert!(pane.bytes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn redelivery_refuses_a_busy_pane_instead_of_queueing_an_automatic_submit() {
+        let (shared, _dir, pane, id) = dispatched_to_recording_pane("codex");
+        shared
+            .tasks
+            .lock()
+            .unwrap()
+            .push(task_at("other", "rework", 0));
+
+        let err = shared
+            .reassign_task("sess-1", &id, Some("sess-2"), None)
+            .unwrap_err();
+
+        assert_eq!(err, ReassignError::RedeliveryBusy);
+        assert_eq!(shared.tasks.lock().unwrap()[0].status, "pending");
+        assert!(pane.bytes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_result_stored_while_redelivery_waits_for_the_pane_stops_the_paste() {
+        let (shared, _dir, pane, id) = dispatched_to_recording_pane("codex");
+        let weak = Arc::downgrade(&shared);
+        let task_id = id.clone();
+        shared.set_test_seam(move |label| {
+            if label == "reassign_before_pane_lock" {
+                weak.upgrade()
+                    .unwrap()
+                    .finish_task("sess-2", &task_id, "the audit is clean")
+                    .unwrap();
+            }
+        });
+
+        let (task, pasted) = shared
+            .reassign_task("sess-1", &id, Some("sess-2"), None)
+            .unwrap();
+
+        assert!(!pasted);
+        assert_eq!(task.status, "done");
+        assert!(task.result.contains("the audit is clean"));
+        assert!(pane.bytes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn completion_cannot_land_between_the_redelivery_check_and_its_write() {
+        let (shared, _dir, pane, id) = dispatched_to_recording_pane("codex");
+        let weak = Arc::downgrade(&shared);
+        let task_id = id.clone();
+        let finisher = Arc::new(Mutex::new(None));
+        let slot = finisher.clone();
+        shared.set_test_seam(move |label| {
+            if label != "reassign_before_write" {
+                return;
+            }
+            let shared = weak.upgrade().unwrap();
+            let (worker, id) = (shared.clone(), task_id.clone());
+            *slot.lock().unwrap() = Some(thread::spawn(move || {
+                worker.finish_task("sess-2", &id, "done").unwrap();
+            }));
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(shared.tasks.lock().unwrap()[0].status, "pending");
+        });
+
+        let (_, pasted) = shared
+            .reassign_task("sess-1", &id, Some("sess-2"), None)
+            .unwrap();
+        let handle = finisher.lock().unwrap().take().expect("seam not reached");
+        handle.join().unwrap();
+
+        assert!(pasted);
+        assert_eq!(shared.tasks.lock().unwrap()[0].status, "done");
+        assert!(!pane.bytes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_queued_task_promoted_mid_call_is_not_submitted_a_second_time() {
+        let (shared, _dir) = shared_for_test();
+        let pane = crate::tests::RecordingPane::new(&shared.engine, "sess-2", "claude");
+        shared
+            .tasks
+            .lock()
+            .unwrap()
+            .push(task_at("waiting", "queued", 0));
+        let weak = Arc::downgrade(&shared);
+        // Stands in for a drain that promotes and types the task between the
+        // call's first read of it and its mutation.
+        shared.set_test_seam(move |label| {
+            if label == "reassign_before_mutation" {
+                weak.upgrade().unwrap().tasks.lock().unwrap()[0].status = "pending".into();
+            }
+        });
+
+        let outcome = shared.reassign_task("sess-1", "waiting", Some("sess-2"), None);
+
+        assert_eq!(outcome.map(|_| ()), Err(ReassignError::SameTarget));
+        assert!(pane.bytes.lock().unwrap().is_empty());
     }
 
     #[test]
