@@ -12057,6 +12057,32 @@ mod tests {
         assert!(String::from_utf8_lossy(&previous.bytes.lock().unwrap()).contains("waiting"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reassigning_an_interrupted_review_to_the_same_reviewer_delivers_only_its_notice() {
+        use crate::tests::RecordingPane;
+        let (shared, _dir) = shared_for_test();
+        let pane = RecordingPane::new(&shared.engine, "sess-3", "codex");
+        shared.connected.lock().unwrap().insert("sess-3".into());
+        let mut review = task_at("review", "in_review", 10);
+        review.reviewer = "sess-3".into();
+        super::recover_pane_tasks_on_load(std::slice::from_mut(&mut review), 99);
+        let mut queued = task_at("waiting", STATUS_QUEUED, 20);
+        queued.target = "sess-3".into();
+        shared.tasks.lock().unwrap().extend([review, queued]);
+
+        shared
+            .reassign_task("sess-1", "review", None, Some("sess-3"))
+            .unwrap();
+
+        let snapshot = shared.tasks_snapshot();
+        let waiting = snapshot.iter().find(|t| t.id == "waiting").unwrap();
+        assert_eq!(waiting.status, STATUS_QUEUED);
+        let typed = String::from_utf8_lossy(&pane.bytes.lock().unwrap()).into_owned();
+        assert_eq!(typed.matches("Review task review").count(), 1);
+        assert!(!typed.contains("task_id waiting"));
+    }
+
     #[tokio::test]
     async fn waiting_on_an_interrupted_review_returns_reassignment_guidance() {
         let (shared, _dir) = shared_for_test();
