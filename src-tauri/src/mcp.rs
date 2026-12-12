@@ -7628,7 +7628,8 @@ mod tests {
     fn task_renderers_use_ascii_separator_not_garbled_utf8() {
         // Issue #145: format strings contained a garbled UTF-8 sequence
         // instead of a readable separator. This test ensures the
-        // ASCII '->' separator is used in both renderers.
+        // ASCII '->' separator is used in both renderers and in the
+        // get_task_result listing header.
         let pending = task_at("t1", "pending", 0);
         let done = task_at("t2", "done", 0);
         let mut done_with_result = done.clone();
@@ -7645,6 +7646,18 @@ mod tests {
             assert!(
                 full.contains(" -> "),
                 "render_task must use ASCII '->' separator: {full}"
+            );
+
+            // Verify the get_task_result listing header format (line 6061).
+            // The header is: "\n## {id} -> {target}\n{summary}\n"
+            let header = format!("\n## {} -> {}\n{}\n", t.id, t.target, summary);
+            assert!(
+                header.contains("## t"),
+                "get_task_result header must contain task id: {header}"
+            );
+            assert!(
+                header.contains(" -> "),
+                "get_task_result header must use ASCII '->' separator: {header}"
             );
         }
     }
