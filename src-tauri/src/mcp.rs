@@ -3772,7 +3772,7 @@ impl Shared {
         id: &str,
         new_target: Option<&str>,
         new_reviewer: Option<&str>,
-    ) -> Result<(Task, bool), ReassignError> {
+    ) -> Result<(Task, Delivery), ReassignError> {
         // Retargeting redelivers into the new target's terminal, the same as
         // dispatch, so it is gated by Stop the same way dispatch is. Handing
         // a task to a new reviewer types nothing into any terminal and is
@@ -3900,7 +3900,7 @@ impl Shared {
             if task.status == "in_review" && !task.notice_delivered {
                 self.drain_pane(&task.reviewer);
             }
-            return Ok((task, true));
+            return Ok((task, Delivery::Submitted));
         }
 
         // Held from here alongside `delivery_gate`, for the new target:
@@ -3927,7 +3927,7 @@ impl Shared {
         {
             drop(pane_gate);
             drop(delivery_gate);
-            return Ok((current, false));
+            return Ok((current, Delivery::None));
         }
         if redelivery {
             self.hit_test_seam("reassign_before_write");
@@ -3937,7 +3937,12 @@ impl Shared {
             drop(delivery_gate);
             // A failed paste leaves the task as it was: still pending, on the
             // pane that may well be working on it.
-            return Ok((task, pasted));
+            let delivery = if pasted {
+                Delivery::Pasted
+            } else {
+                Delivery::None
+            };
+            return Ok((task, delivery));
         }
 
         // Occupancy of the NEW target, checked while still under both gates
@@ -3978,7 +3983,7 @@ impl Shared {
             });
             drop(pane_gate);
             drop(delivery_gate);
-            (queued, false)
+            (queued, Delivery::None)
         } else {
             // Same delivery path `dispatch_task` uses, so a reassigned brief
             // looks to the new target exactly like a fresh dispatch: typed
@@ -4005,7 +4010,12 @@ impl Shared {
                     .cloned()
                     .unwrap_or(task)
             };
-            (result, delivered)
+            let delivery = if delivered {
+                Delivery::Submitted
+            } else {
+                Delivery::None
+            };
+            (result, delivery)
         };
 
         if let Some(old_target) = previous_target {
@@ -4928,6 +4938,17 @@ fn cancel_pending(tasks: &mut [Task], id: &str, reason: &str, now_ms: u64) -> Ca
     // otherwise show "cancelled, reviewer gone" forever.
     t.reviewer_gone = false;
     CancelOutcome::Cancelled
+}
+
+/// What a successful `reassign_task` did with the brief or review notice.
+#[derive(Debug, PartialEq)]
+enum Delivery {
+    /// Nothing reached a terminal here: queued, overtaken, or the write failed.
+    None,
+    /// Handed to the normal delivery path, which presses Enter.
+    Submitted,
+    /// Put in the pane's input for a person to submit.
+    Pasted,
 }
 
 /// Why a reassignment was refused.
@@ -6005,19 +6026,12 @@ impl BrainHandler {
         if let Err(refusal) = self.require_conductor() {
             return refusal;
         }
-        let redelivery = reviewer.is_none()
-            && target.is_some_and(|target| {
-                let tasks = self.shared.tasks.lock().unwrap();
-                tasks
-                    .iter()
-                    .any(|t| t.id == p.task_id && is_redelivery(t, target))
-            });
         match self.shared.reassign_task(&self.author(), &p.task_id, target, reviewer) {
-            Ok((task, true)) if redelivery => format!(
+            Ok((task, Delivery::Pasted)) => format!(
                 "Task '{}' pasted into {}'s input box and NOT submitted. Ask the human to check that the pane shows its input box, holding the brief once, and press Enter.",
                 task.id, task.target
             ),
-            Ok((task, delivered)) if target.is_some() && delivered => format!(
+            Ok((task, Delivery::Submitted)) if target.is_some() => format!(
                 "Task '{}' reassigned to {}: redelivered and reset to pending.",
                 task.id, task.target
             ),
@@ -6757,10 +6771,10 @@ mod tests {
         review_pending, review_request_notice, reviewing_label, rework_notice, select_tasks,
         single_line, status_tag, still_open, task_for_reader, truncate_bytes, truncate_chars,
         validate_path_component, wait_timeout, AgentSession, AskError, BrainHandler, CancelOutcome,
-        Entry, Exchange, Identify, Notifier, Parameters, ReassignError, Shared, StoreRecord, Task,
-        TaskAccessError, MAX_QUESTIONS_PER_TASK, QUEUE_CAP, RECENT_FINISHED, REVIEW_WAIVED,
-        STATUS_ABANDONED, STATUS_BLOCKED, STATUS_QUEUED, TASK_ECHO_CHARS, TASK_OVERDUE_MS,
-        WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
+        Delivery, Entry, Exchange, Identify, Notifier, Parameters, ReassignError, Shared,
+        StoreRecord, Task, TaskAccessError, MAX_QUESTIONS_PER_TASK, QUEUE_CAP, RECENT_FINISHED,
+        REVIEW_WAIVED, STATUS_ABANDONED, STATUS_BLOCKED, STATUS_QUEUED, TASK_ECHO_CHARS,
+        TASK_OVERDUE_MS, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
     };
     use super::{
         check_request_field, request_staleness, startup_admission, startup_label, RequestState,
@@ -10429,7 +10443,7 @@ mod tests {
         // waiting any less than that proves nothing.
         thread::sleep(Duration::from_millis(crate::SUBMIT_CEILING_MS + 1_500));
 
-        assert!(pasted);
+        assert_eq!(pasted, Delivery::Pasted);
         assert_eq!(task.status, "pending");
         let prompt = dispatch_prompt("sess-1", &id, "audit the parser");
         let wire = crate::pane_input::frame("codex", &prompt);
@@ -10504,7 +10518,7 @@ mod tests {
             .reassign_task("sess-1", &id, Some("sess-2"), None)
             .unwrap();
 
-        assert!(!pasted);
+        assert_eq!(pasted, Delivery::None);
         assert_eq!(task.status, "done");
         assert!(task.result.contains("the audit is clean"));
         assert!(pane.bytes.lock().unwrap().is_empty());
@@ -10534,7 +10548,7 @@ mod tests {
                 .reassign_task("sess-1", &id, Some("sess-3"), None)
                 .unwrap();
 
-            assert!(!delivered, "{overtaken_by}");
+            assert_eq!(delivered, Delivery::None, "{overtaken_by}");
             assert!(old.bytes.lock().unwrap().is_empty(), "{overtaken_by}");
             assert!(new.bytes.lock().unwrap().is_empty(), "{overtaken_by}");
         }
@@ -10567,7 +10581,7 @@ mod tests {
         let handle = finisher.lock().unwrap().take().expect("seam not reached");
         handle.join().unwrap();
 
-        assert!(pasted);
+        assert_eq!(pasted, Delivery::Pasted);
         assert_eq!(shared.tasks.lock().unwrap()[0].status, "done");
         assert!(!pane.bytes.lock().unwrap().is_empty());
     }
