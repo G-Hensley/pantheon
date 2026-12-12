@@ -7647,17 +7647,26 @@ mod tests {
                 full.contains(" -> "),
                 "render_task must use ASCII '->' separator: {full}"
             );
+        }
 
-            // Verify the get_task_result listing header format (line 6061).
-            // The header is: "\n## {id} -> {target}\n{summary}\n"
-            let header = format!("\n## {} -> {}\n{}\n", t.id, t.target, summary);
+        // The listing header is built by the tool itself, so call the tool.
+        let (shared, _dir) = shared_for_test();
+        shared
+            .tasks
+            .lock()
+            .unwrap()
+            .extend([pending, done_with_result]);
+        let listing = BrainHandler::bound_to(shared, "sess-1".into()).get_task_result(Parameters(
+            super::TaskQuery {
+                task_id: String::new(),
+                include_all: true,
+                status: String::new(),
+            },
+        ));
+        for header in ["\n## t1 -> sess-2\n", "\n## t2 -> sess-2\n"] {
             assert!(
-                header.contains("## t"),
-                "get_task_result header must contain task id: {header}"
-            );
-            assert!(
-                header.contains(" -> "),
-                "get_task_result header must use ASCII '->' separator: {header}"
+                listing.contains(header),
+                "get_task_result header must use ASCII '->' separator: {listing}"
             );
         }
     }
