@@ -10470,6 +10470,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn redelivery_refuses_a_pane_held_by_a_headless_run() {
+        let (shared, _dir, pane, id) = dispatched_to_recording_pane("codex");
+        shared
+            .headless_running
+            .lock()
+            .unwrap()
+            .insert("headless".into(), "sess-2".into());
+
+        let outcome = shared.reassign_task("sess-1", &id, Some("sess-2"), None);
+
+        assert_eq!(outcome.map(|_| ()), Err(ReassignError::RedeliveryBusy));
+        assert_eq!(shared.tasks.lock().unwrap()[0].status, "pending");
+        assert!(pane.bytes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_result_stored_while_redelivery_waits_for_the_pane_stops_the_paste() {
         let (shared, _dir, pane, id) = dispatched_to_recording_pane("codex");
         let weak = Arc::downgrade(&shared);
