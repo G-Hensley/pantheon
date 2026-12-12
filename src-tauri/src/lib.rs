@@ -945,20 +945,8 @@ impl SessionManager {
     /// A `true` return therefore means "delivered to the terminal", not "already
     /// submitted".
     pub fn submit_to(self: &Arc<Self>, id: &str, prompt: &str) -> bool {
-        // Resolve the program, clock and final size guard under the same lock
-        // as the write. A queued/retargeted task cannot borrow another host's
-        // larger allowance. The probe uses this exact write/framing helper.
-        let (clock, baseline, payload_len) = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let Some(h) = sessions.get_mut(id) else {
-                return false;
-            };
-            let baseline = h.last_output.load(Ordering::Relaxed);
-            let Ok(payload_len) = pane_input::write_prompt(h.writer.as_mut(), &h.program, prompt)
-            else {
-                return false;
-            };
-            (h.last_output.clone(), baseline, payload_len)
+        let Some((clock, baseline, payload_len)) = self.write_brief(id, prompt) else {
+            return false;
         };
 
         let engine = self.clone();
@@ -977,6 +965,25 @@ impl SessionManager {
             engine.write_to(&id, "\r");
         });
         true
+    }
+
+    /// Put `prompt` in a session's input and send no Enter, for a caller that
+    /// cannot know what is on screen: submitting is left to the person.
+    pub fn paste_to(&self, id: &str, prompt: &str) -> bool {
+        self.write_brief(id, prompt).is_some()
+    }
+
+    /// The write half of delivery. Returns the output clock, its value before
+    /// the write and the payload length, which the submit wait needs.
+    fn write_brief(&self, id: &str, prompt: &str) -> Option<(Arc<AtomicU64>, u64, usize)> {
+        // Resolve the program, clock and final size guard under the same lock
+        // as the write. A queued/retargeted task cannot borrow another host's
+        // larger allowance. The probe uses this exact write/framing helper.
+        let mut sessions = self.sessions.lock().unwrap();
+        let h = sessions.get_mut(id)?;
+        let baseline = h.last_output.load(Ordering::Relaxed);
+        let payload_len = pane_input::write_prompt(h.writer.as_mut(), &h.program, prompt).ok()?;
+        Some((h.last_output.clone(), baseline, payload_len))
     }
 
     /// Ids of every session the manager still holds.

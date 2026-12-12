@@ -229,7 +229,10 @@ moves a pending, overdue, queued, or already-abandoned task to a new live
 target (redelivering the brief, or re-queuing it if that target is itself
 busy), or hands an in_review or rework task to a new live reviewer, so a
 session that is stuck, gone, or already given up on does not have to leave
-the work stranded. `review_task` changes the task's record and delivers the
+the work stranded. Naming a pending or overdue task's own target pastes the
+brief into that pane again, for a delivery the pane never read. It works for
+Codex panes only and sends no Enter, since a menu or approval prompt may be on
+screen: a person checks the pane and presses Enter. `review_task` changes the task's record and delivers the
 result: approving frees the reviewer's own pane for its queue, and rejecting
 types a rework notice straight into the target's terminal, so the conductor
 does not have to relay what the review found by hand. `get_task_result` is no
