@@ -10550,6 +10550,67 @@ mod tests {
         assert!(pane.bytes.lock().unwrap().is_empty());
     }
 
+    #[cfg(target_os = "linux")]
+    fn reassign_to_same_target(shared: &Arc<Shared>, id: &str) -> String {
+        shared.set_conductor(Some("sess-1".to_string()));
+        BrainHandler::bound_to(shared.clone(), "sess-1".into()).reassign_task(Parameters(
+            super::ReassignArgs {
+                task_id: id.into(),
+                target: "sess-2".into(),
+                reviewer: String::new(),
+            },
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_redelivery_paste_leaves_the_task_pending_and_says_so() {
+        let (shared, _dir, pane, id) = dispatched_to_recording_pane("codex");
+        let bytes = pane.bytes.clone();
+        let pane = Mutex::new(Some(pane));
+        // The session goes away after every check has passed.
+        shared.set_test_seam(move |label| {
+            if label == "reassign_before_write" {
+                drop(pane.lock().unwrap().take());
+            }
+        });
+
+        let reply = reassign_to_same_target(&shared, &id);
+
+        assert!(reply.contains("delivery did not happen"), "{reply}");
+        assert!(!reply.contains("NOT submitted"), "{reply}");
+        assert_eq!(shared.tasks.lock().unwrap()[0].status, "pending");
+        assert!(bytes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tool_reply_tells_the_conductor_a_redelivery_was_not_submitted() {
+        let (shared, _dir, _pane, id) = dispatched_to_recording_pane("codex");
+
+        let reply = reassign_to_same_target(&shared, &id);
+
+        assert!(reply.contains("NOT submitted"), "{reply}");
+        assert!(reply.contains("press Enter"), "{reply}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tool_reply_names_why_a_redelivery_was_refused() {
+        let (shared, _dir, _pane, id) = dispatched_to_recording_pane("claude");
+        let reply = reassign_to_same_target(&shared, &id);
+        assert!(reply.contains("only a Codex pane"), "{reply}");
+
+        let (shared, _dir, _pane, id) = dispatched_to_recording_pane("codex");
+        shared
+            .tasks
+            .lock()
+            .unwrap()
+            .push(task_at("other", "rework", 0));
+        let reply = reassign_to_same_target(&shared, &id);
+        assert!(reply.contains("other work holds that pane"), "{reply}");
+    }
+
     #[test]
     fn reassign_pending_refuses_to_retarget_onto_the_reviewer() {
         // Finding 1, second round: without this, a pending task can be
