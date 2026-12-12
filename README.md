@@ -144,7 +144,7 @@ launch through arguments and environment only:
 | Claude Code | `--mcp-config <per-session file>` (additive; your other MCP servers still load) |
 | Codex | `-c mcp_servers.pantheon.url=…` |
 | opencode | `OPENCODE_CONFIG=<per-session file>` (merged over your global config; a project's own `opencode.json` merges over it in turn) plus `--standalone`, because opencode v2's shared background service does not read a per-process config. The pane's model is pinned through `OPENCODE_CONFIG_CONTENT`, which loads last: v2 has no launch flag for it |
-| Antigravity (`agy`) | Environment only: `PANTHEON_MCP_URL` and `PANTHEON_MCP_TOKEN`, read by a small bridge that agy starts. agy has no launch flag or per-run file for an MCP server, so the bridge needs the one-time setup below |
+| Antigravity (`agy`) | `PANTHEON_MCP_URL` and `PANTHEON_MCP_TOKEN` in the environment, read by a small bridge that agy starts. agy has no launch flag or per-run file for an MCP server, so the bridge needs the one-time setup below. The wiring adds one argument pair: `--settings` with a session-only allow rule for the tools of the `pantheon` server |
 | Shell | none |
 
 Pantheon never writes to your global agent config. agy is the one CLI that
@@ -175,6 +175,20 @@ and token in its environment, and the bridge forwards agy's calls there, to
 loopback only. agy started anywhere else gets a server with no tools in it, and
 nothing is contacted. Until the installer has run, an agy pane is a working
 terminal with no Pantheon tools.
+
+agy asks before every call to an MCP tool that no allow rule covers, and a
+dispatched task would wait at that prompt. So each agy pane is started with
+`--settings '{"permissions":{"allow":["mcp(pantheon/*)"]}}'`: one rule, for
+every tool of the MCP server named `pantheon`. `agy --help` (1.5.24) describes
+`--settings` as "for this session only, never saved", and in four measured
+runs its settings and MCP config files were unchanged afterwards, so agy
+started anywhere else still asks. The rule matches by server name, not by where the
+server came from: a server named `pantheon` that something other than the
+installer defined (a plugin, or a workspace file if agy loads one) would be
+allowed inside a pane too. That is read from agy's documentation and has not
+been tested. agy documents deny and ask rules as ranking above allow rules;
+whether rules saved in your own settings still apply beside session settings
+has not been measured.
 
 On Linux agy ships as a strictly confined snap, which can read only the
 non-hidden folders of your home directory. Pantheon keeps isolated worktrees
@@ -359,21 +373,24 @@ exchange is kept on the task, so an answer given once is not asked again.
   cancel plus a fresh dispatch to retarget. The quiet window is a delay, not a
   worktree lock: a pane thinking silently can still be active.
 
-- **An Antigravity (`agy`) pane asks before Pantheon tool calls.**
-  agy showed its own confirmation prompt for both MCP calls made so far, and
-  Pantheon does not answer it. A dispatched task therefore waits in the pane
-  until someone approves the `complete_task` call, and the conductor sees a
-  task with no activity (at most an attention notice after five quiet
-  minutes). Whether agy can be told to trust Pantheon's tools is not yet
-  known. Observed once on agy 1.5.24 (Linux snap), 2026-12-11: the pane
+- **An Antigravity (`agy`) pane has been seen working once, and not yet with
+  its allow rule.** Observed on agy 1.5.24 (Linux snap), 2026-12-11: the pane
   opened on the chosen model, called `list_sessions`, received a dispatched
   brief in its input and started on it unprompted, and its `complete_task`
-  reached the conductor nine minutes later, all but about ten seconds of
-  that spent at the prompt. Not yet observed: agy showing the connect-time
-  instructions to its model, and any agy build other than the snap. An
-  isolated agy session is refused under the snap (see
-  [How agents connect](#how-agents-connect)), agents cannot request an agy
-  pane, and headless dispatch does not support agy. As with Codex, the
+  reached the conductor. That run was before panes were started with an allow
+  rule (see [How agents connect](#how-agents-connect)): agy asked before both
+  calls, and the task spent all but about ten seconds of its nine minutes at
+  the prompt. The rule was measured the same day outside Pantheon, against a
+  stand-in endpoint behind the installed bridge. With it agy made the call
+  without asking, in print mode and in its interactive screen, and its
+  settings and MCP config files were unchanged afterwards. In print mode,
+  which cannot ask, the call was refused without the rule and with a rule
+  naming another tool. Not yet observed: a Pantheon pane
+  running with the rule, the argument reaching agy intact through `cmd.exe`
+  on Windows, agy showing the connect-time instructions to its model, and any
+  agy build other than the snap. An isolated agy session is refused under the
+  snap (see [How agents connect](#how-agents-connect)), agents cannot request
+  an agy pane, and headless dispatch does not support agy. As with Codex, the
   pane's token sits in the agent's environment, so a command the agent runs
   can read it.
 - **Isolated work has no merge path.** A session's branch (`pantheon/<id>-<uid>`)
