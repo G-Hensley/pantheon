@@ -1452,6 +1452,26 @@ fn validate_human_dispatch(target: &str, task: &str) -> Result<(String, String),
 /// observer the token exists to stop.
 const CODEX_TOKEN_ENV: &str = "PANTHEON_MCP_TOKEN";
 
+/// The approval mode a Codex session is started with for the tools of the
+/// `pantheon` server, passed as a `-c` override and so never written to the
+/// owner's `config.toml`.
+///
+/// Codex 0.172.0 and 0.177.3 reject any value here but `auto`, `prompt`,
+/// `writes` and `approve`, and the documentation pages read for this change
+/// define only `writes`. What `approve` does was therefore
+/// observed, on 2026-12-13 with Codex 0.177.3 in `codex exec` against a
+/// one-tool test server whose tool, like Pantheon's, carries no read-only
+/// marking: with the key absent or set to `prompt` the call was cancelled
+/// for want of an approval; with `approve` it ran; and with `approve` on one
+/// server, a second server's tool was still cancelled. `codex mcp get` shows
+/// the same override accepted by 0.172.0. An interactive pane has not been
+/// watched with it.
+///
+/// The override is keyed by server name. If the owner's own Codex config also
+/// defines a server called `pantheon`, this mode applies to that entry merged
+/// with Pantheon's endpoint; that case is untested.
+const CODEX_PANTHEON_TOOLS_APPROVAL: &str = "approve";
+
 /// Write a token-bearing session config. Unix permissions are forced to 0600.
 /// Windows still uses the containing directory's default ACL; explicit ACL
 /// hardening is pending operator policy and is not implemented here.
@@ -1555,8 +1575,24 @@ fn agent_mcp_wiring(
         }
         // A bare value fails TOML parsing, at which point Codex documents that it
         // falls back to the raw string — which sidesteps nested quoting.
+        //
+        // The second override is the one permission Pantheon asks of Codex: the
+        // approval mode for the tools of the `pantheon` server, for this run
+        // only. Without it a Codex pane can stop at its own approval prompt
+        // before `complete_task` or `review_task`, and a pane that waits for a
+        // person there cannot work unattended (#160). It names this one server,
+        // so a tool from any other server is still governed by the owner's own
+        // Codex config. See `CODEX_PANTHEON_TOOLS_APPROVAL` for what is and is
+        // not established about the value.
         "codex" => {
-            let mut args = vec!["-c".to_string(), format!("mcp_servers.pantheon.url={url}")];
+            let mut args = vec![
+                "-c".to_string(),
+                format!("mcp_servers.pantheon.url={url}"),
+                "-c".to_string(),
+                format!(
+                    "mcp_servers.pantheon.default_tools_approval_mode={CODEX_PANTHEON_TOOLS_APPROVAL}"
+                ),
+            ];
             let mut env = vec![];
             if let Some(t) = token {
                 args.push("-c".to_string());
@@ -3870,6 +3906,46 @@ mod tests {
         );
         assert!(!args.join(" ").contains("bearer_token_env_var"));
         assert!(env.is_empty());
+    }
+
+    #[test]
+    fn a_codex_session_sets_an_approval_mode_for_pantheons_server_only() {
+        // A Codex pane that stops at its own approval prompt before
+        // `complete_task` cannot work unattended (#160). The override must
+        // name the one server Pantheon adds: an approval mode for anything
+        // else is the owner's to set, not Pantheon's.
+        let approve = "mcp_servers.pantheon.default_tools_approval_mode=approve";
+        let url = "mcp_servers.pantheon.url=http://127.0.0.1:1/mcp";
+
+        let (with_token, _) = agent_mcp_wiring(
+            "codex",
+            "sess-approve-codex",
+            "http://127.0.0.1:1/mcp",
+            Some("secret123"),
+            None,
+        );
+        assert_eq!(
+            with_token,
+            [
+                "-c",
+                url,
+                "-c",
+                approve,
+                "-c",
+                "mcp_servers.pantheon.bearer_token_env_var=PANTHEON_MCP_TOKEN",
+            ]
+        );
+
+        // The mode does not depend on the token: a session without one is
+        // still a dispatch target.
+        let (without_token, _) = agent_mcp_wiring(
+            "codex",
+            "sess-approve-codex2",
+            "http://127.0.0.1:1/mcp",
+            None,
+            None,
+        );
+        assert_eq!(without_token, ["-c", url, "-c", approve]);
     }
 
     #[test]

@@ -142,7 +142,7 @@ launch through arguments and environment only:
 | Session | Mechanism |
 |---|---|
 | Claude Code | `--mcp-config <per-session file>` (additive; your other MCP servers still load) |
-| Codex | `-c mcp_servers.pantheon.url=…` |
+| Codex | `-c mcp_servers.pantheon.url=…`, plus `-c mcp_servers.pantheon.default_tools_approval_mode=approve` so the session can call the tools of the `pantheon` server without stopping to ask. It names that one server and applies to that run only |
 | opencode | `OPENCODE_CONFIG=<per-session file>` (merged over your global config; a project's own `opencode.json` merges over it in turn) plus `--standalone`, because opencode v2's shared background service does not read a per-process config. The pane's model is pinned through `OPENCODE_CONFIG_CONTENT`, which loads last: v2 has no launch flag for it |
 | Antigravity (`agy`) | `PANTHEON_MCP_URL` and `PANTHEON_MCP_TOKEN` in the environment, read by a small bridge that agy starts. agy has no launch flag or per-run file for an MCP server, so the bridge needs the one-time setup below. The wiring adds one argument pair: `--settings` with a session-only allow rule for the tools of the `pantheon` server |
 | Shell | none |
@@ -417,6 +417,21 @@ exchange is kept on the task, so an answer given once is not asked again.
   responsible for a submission, and pending Pantheon session approvals. Review
   feedback is delivered in full when it fits; longer feedback explicitly directs
   the worker to the complete findings through `get_task_result`.
+- **A Codex pane's approval for Pantheon's tools is set, and not yet watched in
+  a pane.** A Codex session is started with
+  `mcp_servers.pantheon.default_tools_approval_mode=approve`, because a pane
+  that stops at Codex's own approval prompt before `complete_task` or
+  `review_task` waits for a person and Pantheon cannot see that it is waiting.
+  Observed on 2026-12-13 with Codex 0.177.3 in `codex exec`, against a one-tool
+  test server: without the setting the call was cancelled for want of an
+  approval, with it the call ran, and a second server's tool was still
+  cancelled. Your Codex `config.toml` had the same size and modification time
+  afterwards. Not yet
+  observed: an interactive Codex pane running with the setting, and the
+  argument reaching Codex intact through `cmd.exe` on Windows. The setting
+  covers every tool of the `pantheon` server, and Pantheon passes no other
+  approval or sandbox setting. If your Codex config already defines a server
+  named `pantheon`, the setting would apply to it too; that case is untested.
 - **Dirty worktree recovery is manual.** Closing a session refuses to remove
   its dirty worktree, preserving uncommitted edits on disk, but the UI does
   not yet show the preserved path or offer a recovery workflow.
