@@ -193,6 +193,19 @@ function ModelPicker({
 
 // ⌘K-style launcher: pick which agent/CLI to open in a new pane. (Atelier's
 // command-palette feel; keyboard-first with Escape to dismiss.)
+// A digit typed into a field is text, not a shortcut: a model id such as
+// opus-4-1 holds digits, and pressing one must not launch a session.
+function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  const tag = el?.tagName?.toLowerCase();
+  return (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    el?.isContentEditable === true
+  );
+}
+
 export function SessionLauncher({
   onPick,
   onClose,
@@ -270,6 +283,7 @@ export function SessionLauncher({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
+      if (isTypingTarget(e.target)) return;
       const n = Number(e.key);
       if (n >= 1 && n <= SESSION_TYPES.length) {
         pick(SESSION_TYPES[n - 1]);

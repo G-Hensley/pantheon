@@ -50,6 +50,22 @@ describe("<SessionLauncher>", () => {
     );
   });
 
+  it("ignores the number shortcuts while a model field has focus", () => {
+    const onPick = vi.fn();
+    render(
+      <SessionLauncher onPick={onPick} onClose={() => {}} project={null} />,
+    );
+    const claudeItem = screen.getByText("Claude Code").closest(".launcher-item")!;
+    const input = claudeItem.querySelector("input") as HTMLInputElement;
+    input.focus();
+    // Typing "1" into a model id such as opus-4-1 is not a shortcut.
+    fireEvent.keyDown(input, { key: "1" });
+    expect(onPick).not.toHaveBeenCalled();
+    // The shortcut still works from the launcher itself.
+    fireEvent.keyDown(window, { key: "1" });
+    expect(onPick).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses to pick opencode without a model and says why", () => {
     const onPick = vi.fn();
     render(
